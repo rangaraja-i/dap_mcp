@@ -1,7 +1,26 @@
 import { DapAdapterExitedError } from "../dap/errors.js";
 import type { DapExit } from "../dap/client.js";
+import type { DebugProtocol } from "@vscode/debugprotocol";
 
 export type DebugSessionState = "starting" | "active" | "stopped" | "failed";
+export type DebugExecutionState = "running" | "paused";
+
+export interface DebugRuntimeSnapshot {
+  executionState: DebugExecutionState;
+  activeThreadId?: number;
+  pauseReason?: string;
+  hitBreakpointIds?: number[];
+  exception?: {
+    threadId?: number;
+    text?: string;
+    description?: string;
+  };
+}
+
+export interface DebugBreakpointSet {
+  sourcePath: string;
+  breakpoints: DebugProtocol.Breakpoint[];
+}
 
 export interface DebugSessionSnapshot {
   id: string;
@@ -10,10 +29,17 @@ export interface DebugSessionSnapshot {
   createdAt: number;
   updatedAt: number;
   failureReason?: string;
+  runtime?: DebugRuntimeSnapshot;
+  breakpoints?: DebugBreakpointSet[];
 }
 
 export interface DebugAdapterConnection {
   onExit(listener: (exit: DapExit) => void): () => void;
+  onEvent?(listener: (event: DebugProtocol.Event) => void): () => void;
+  sendRequest?<TArgs = unknown, TBody = unknown>(
+    command: string,
+    args?: TArgs,
+  ): Promise<{ body?: TBody }>;
   dispose(): Promise<void>;
 }
 
@@ -44,9 +70,12 @@ type InternalSession = {
   updatedAt: number;
   cleanupDone: boolean;
   failureReason?: string;
+  runtime?: DebugRuntimeSnapshot;
+  breakpoints: Map<string, DebugProtocol.Breakpoint[]>;
   adapter?: DebugAdapterConnection;
   cleanup?: () => Promise<void> | void;
   unsubscribeExit?: () => void;
+  unsubscribeEvent?: () => void;
 };
 
 export class DebugSessionNotFoundError extends Error {
@@ -83,6 +112,11 @@ export class DebugSessionManager {
       session.unsubscribeExit = launched.adapter.onExit((exit) => {
         void this.failFromAdapterExit(session, exit);
       });
+      if (launched.adapter.onEvent) {
+        session.unsubscribeEvent = launched.adapter.onEvent((event) => {
+          this.applyAdapterEvent(session, event);
+        });
+      }
       this.transition(session, "active");
       return this.toSnapshot(session);
     } catch (error) {
@@ -111,6 +145,43 @@ export class DebugSessionManager {
     return this.toSnapshot(session);
   }
 
+  async sendAdapterRequest<TArgs = unknown, TBody = unknown>(
+    sessionId: string,
+    command: string,
+    args?: TArgs,
+  ): Promise<TBody | undefined> {
+    const session = this.getInternalSession(sessionId);
+    if (!session.adapter?.sendRequest) {
+      throw new Error(`Debug session adapter does not support DAP requests: ${sessionId}`);
+    }
+
+    const response = await session.adapter.sendRequest<TArgs, TBody>(command, args);
+    return response.body;
+  }
+
+  recordBreakpoints(
+    sessionId: string,
+    sourcePath: string,
+    breakpoints: DebugProtocol.Breakpoint[],
+  ): DebugBreakpointSet[] {
+    const session = this.getInternalSession(sessionId);
+    if (breakpoints.length === 0) {
+      session.breakpoints.delete(sourcePath);
+    } else {
+      session.breakpoints.set(sourcePath, breakpoints);
+    }
+    session.updatedAt = this.now();
+    return this.listBreakpoints(sessionId);
+  }
+
+  listBreakpoints(sessionId: string): DebugBreakpointSet[] {
+    const session = this.getInternalSession(sessionId);
+    return [...session.breakpoints.entries()].map(([sourcePath, breakpoints]) => ({
+      sourcePath,
+      breakpoints,
+    }));
+  }
+
   private createSession(strategyId: string): InternalSession {
     const timestamp = this.now();
     const session: InternalSession = {
@@ -120,6 +191,7 @@ export class DebugSessionManager {
       createdAt: timestamp,
       updatedAt: timestamp,
       cleanupDone: false,
+      breakpoints: new Map(),
     };
 
     this.sessions.set(session.id, session);
@@ -146,8 +218,70 @@ export class DebugSessionManager {
 
     session.cleanupDone = true;
     session.unsubscribeExit?.();
+    session.unsubscribeEvent?.();
     await session.adapter?.dispose();
     await session.cleanup?.();
+  }
+
+  private applyAdapterEvent(session: InternalSession, event: DebugProtocol.Event): void {
+    if (event.event === "stopped") {
+      this.applyStoppedEvent(session, event as DebugProtocol.StoppedEvent);
+      return;
+    }
+
+    if (event.event === "continued") {
+      this.applyContinuedEvent(session, event as DebugProtocol.ContinuedEvent);
+    }
+  }
+
+  private applyStoppedEvent(
+    session: InternalSession,
+    event: DebugProtocol.StoppedEvent,
+  ): void {
+    const body = event.body;
+    const runtime: DebugRuntimeSnapshot = {
+      executionState: "paused",
+      pauseReason: body.reason,
+    };
+
+    if (body.threadId !== undefined) {
+      runtime.activeThreadId = body.threadId;
+    }
+    if (body.hitBreakpointIds !== undefined) {
+      runtime.hitBreakpointIds = body.hitBreakpointIds;
+    }
+    if (body.reason === "exception") {
+      const exception: NonNullable<DebugRuntimeSnapshot["exception"]> = {};
+      if (body.threadId !== undefined) {
+        exception.threadId = body.threadId;
+      }
+      if (body.text !== undefined) {
+        exception.text = body.text;
+      }
+      if (body.description !== undefined) {
+        exception.description = body.description;
+      }
+      runtime.exception = exception;
+    }
+
+    session.runtime = runtime;
+    session.updatedAt = this.now();
+  }
+
+  private applyContinuedEvent(
+    session: InternalSession,
+    event: DebugProtocol.ContinuedEvent,
+  ): void {
+    const runtime: DebugRuntimeSnapshot = {
+      executionState: "running",
+    };
+
+    if (event.body.threadId !== undefined) {
+      runtime.activeThreadId = event.body.threadId;
+    }
+
+    session.runtime = runtime;
+    session.updatedAt = this.now();
   }
 
   private getInternalSession(sessionId: string): InternalSession {
@@ -183,6 +317,12 @@ export class DebugSessionManager {
 
     if (session.failureReason !== undefined) {
       snapshot.failureReason = session.failureReason;
+    }
+    if (session.runtime !== undefined) {
+      snapshot.runtime = session.runtime;
+    }
+    if (session.breakpoints.size > 0) {
+      snapshot.breakpoints = this.listBreakpoints(session.id);
     }
 
     return snapshot;
