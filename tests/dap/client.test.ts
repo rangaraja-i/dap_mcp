@@ -1,7 +1,9 @@
 import type { DebugProtocol } from "@vscode/debugprotocol";
 import { afterEach, describe, expect, test } from "vitest";
 import { dirname, join } from "node:path";
+import { createServer, type Server, type Socket } from "node:net";
 import { fileURLToPath } from "node:url";
+import { encodeDapMessage } from "../../src/dap/protocol.js";
 import { DapClient } from "../../src/dap/client.js";
 
 const adapterPath = join(
@@ -10,6 +12,7 @@ const adapterPath = join(
 );
 
 const clients: DapClient[] = [];
+const servers: Server[] = [];
 
 function startFakeAdapter(mode: string, requestTimeoutMs = 200): DapClient {
   const client = DapClient.spawn({
@@ -49,6 +52,7 @@ function waitForExit(client: DapClient) {
 afterEach(async () => {
   const pending = clients.splice(0).map((client) => client.dispose());
   await Promise.allSettled(pending);
+  await Promise.allSettled(servers.splice(0).map((server) => closeServer(server)));
 });
 
 describe("DapClient", () => {
@@ -110,4 +114,55 @@ describe("DapClient", () => {
     });
     await expect(exit).resolves.toEqual({ code: 42, signal: null });
   });
+
+  test("connects to a TCP DAP server", async () => {
+    const server = createServer((socket: Socket) => {
+      socket.on("data", () => {
+        const response: DebugProtocol.Response = {
+          seq: 1,
+          type: "response",
+          request_seq: 1,
+          success: true,
+          command: "initialize",
+          body: { supportsConfigurationDoneRequest: true },
+        };
+        socket.write(encodeDapMessage(response));
+      });
+    });
+    servers.push(server);
+
+    const port = await listenOnRandomPort(server);
+    const client = await DapClient.connectTcp({
+      host: "127.0.0.1",
+      port,
+      requestTimeoutMs: 200,
+    });
+    clients.push(client);
+
+    await expect(client.sendRequest("initialize")).resolves.toMatchObject({
+      command: "initialize",
+      body: { supportsConfigurationDoneRequest: true },
+    });
+  });
 });
+
+function listenOnRandomPort(server: Server): Promise<number> {
+  return new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      const address = server.address();
+      if (typeof address === "object" && address) {
+        resolve(address.port);
+        return;
+      }
+
+      reject(new Error("TCP test server did not expose a port"));
+    });
+  });
+}
+
+function closeServer(server: Server): Promise<void> {
+  return new Promise((resolve, reject) => {
+    server.close((error) => (error ? reject(error) : resolve()));
+  });
+}

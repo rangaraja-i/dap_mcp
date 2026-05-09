@@ -1,19 +1,30 @@
 import type { DebugProtocol } from "@vscode/debugprotocol";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { EventEmitter } from "node:events";
+import { createConnection, type Socket } from "node:net";
 import {
   DapAdapterExitedError,
   DapProtocolError,
   DapRequestFailedError,
   DapRequestTimeoutError,
 } from "./errors.js";
-import { DapMessageParser, encodeDapMessage, type DapMessage } from "./protocol.js";
+import {
+  DapMessageParser,
+  encodeDapMessage,
+  type DapMessage,
+} from "./protocol.js";
 
 export interface DapClientOptions {
   command: string;
   args?: readonly string[];
   cwd?: string;
   env?: NodeJS.ProcessEnv;
+  requestTimeoutMs?: number;
+}
+
+export interface TcpDapClientOptions {
+  host: string;
+  port: number;
   requestTimeoutMs?: number;
 }
 
@@ -34,9 +45,17 @@ type DapClientEvents = {
   exit: [DapExit];
 };
 
+interface DapTransport {
+  readonly readable: NodeJS.ReadableStream;
+  readonly writable: NodeJS.WritableStream;
+  onExit(listener: (exit: DapExit) => void): void;
+  onError(listener: (error: Error) => void): void;
+  dispose(exitInfo: DapExit | undefined): Promise<void>;
+}
+
 // Owns a stdio DAP adapter process and maps DAP responses back to requests.
 export class DapClient {
-  private readonly child: ChildProcessWithoutNullStreams;
+  private readonly transport: DapTransport;
   private readonly parser = new DapMessageParser();
   private readonly emitter = new EventEmitter<DapClientEvents>();
   private readonly pending = new Map<number, PendingRequest>();
@@ -45,17 +64,17 @@ export class DapClient {
   private exitInfo: DapExit | undefined;
   private disposed = false;
 
-  private constructor(child: ChildProcessWithoutNullStreams, requestTimeoutMs: number) {
-    this.child = child;
+  private constructor(transport: DapTransport, requestTimeoutMs: number) {
+    this.transport = transport;
     this.requestTimeoutMs = requestTimeoutMs;
 
-    this.child.stdout.on("data", (chunk: Buffer) => {
+    this.transport.readable.on("data", (chunk: Buffer) => {
       this.handleData(chunk);
     });
-    this.child.on("exit", (code, signal) => {
-      this.handleExit({ code, signal });
+    this.transport.onExit((exit) => {
+      this.handleExit(exit);
     });
-    this.child.on("error", (error) => {
+    this.transport.onError((error) => {
       this.rejectPending(error);
     });
   }
@@ -67,7 +86,27 @@ export class DapClient {
       stdio: "pipe",
     });
 
-    return new DapClient(child, options.requestTimeoutMs ?? 5_000);
+    return new DapClient(
+      new ChildProcessDapTransport(child),
+      options.requestTimeoutMs ?? 50_000,
+    );
+  }
+
+  static async connectTcp(options: TcpDapClientOptions): Promise<DapClient> {
+    const socket = createConnection({
+      host: options.host,
+      port: options.port,
+    });
+
+    await new Promise<void>((resolve, reject) => {
+      socket.once("connect", resolve);
+      socket.once("error", reject);
+    });
+
+    return new DapClient(
+      new SocketDapTransport(socket),
+      options.requestTimeoutMs ?? 50_000,
+    );
   }
 
   sendRequest<TArgs = unknown, TBody = unknown>(
@@ -106,7 +145,7 @@ export class DapClient {
         timeout,
       });
 
-      this.child.stdin.write(encodeDapMessage(request), (error) => {
+      this.transport.writable.write(encodeDapMessage(request), (error) => {
         if (!error) {
           return;
         }
@@ -139,20 +178,7 @@ export class DapClient {
     }
 
     this.disposed = true;
-    this.child.stdin.end();
-
-    if (!this.exitInfo && !this.child.killed) {
-      this.child.kill();
-    }
-
-    await new Promise<void>((resolve) => {
-      if (this.exitInfo) {
-        resolve();
-        return;
-      }
-
-      this.child.once("exit", () => resolve());
-    });
+    await this.transport.dispose(this.exitInfo);
   }
 
   private handleData(chunk: Buffer): void {
@@ -224,5 +250,80 @@ export class DapClient {
       pending.reject(error);
       this.pending.delete(seq);
     }
+  }
+}
+
+class ChildProcessDapTransport implements DapTransport {
+  constructor(private readonly child: ChildProcessWithoutNullStreams) {}
+
+  get readable(): NodeJS.ReadableStream {
+    return this.child.stdout;
+  }
+
+  get writable(): NodeJS.WritableStream {
+    return this.child.stdin;
+  }
+
+  onExit(listener: (exit: DapExit) => void): void {
+    this.child.on("exit", (code, signal) => listener({ code, signal }));
+  }
+
+  onError(listener: (error: Error) => void): void {
+    this.child.on("error", listener);
+  }
+
+  async dispose(exitInfo: DapExit | undefined): Promise<void> {
+    this.child.stdin.end();
+
+    if (!exitInfo && !this.child.killed) {
+      this.child.kill();
+    }
+
+    await new Promise<void>((resolve) => {
+      if (exitInfo) {
+        resolve();
+        return;
+      }
+
+      this.child.once("exit", () => resolve());
+    });
+  }
+}
+
+class SocketDapTransport implements DapTransport {
+  private closed = false;
+
+  constructor(private readonly socket: Socket) {
+    this.socket.on("close", () => {
+      this.closed = true;
+    });
+  }
+
+  get readable(): NodeJS.ReadableStream {
+    return this.socket;
+  }
+
+  get writable(): NodeJS.WritableStream {
+    return this.socket;
+  }
+
+  onExit(listener: (exit: DapExit) => void): void {
+    this.socket.on("close", () => listener({ code: null, signal: null }));
+  }
+
+  onError(listener: (error: Error) => void): void {
+    this.socket.on("error", listener);
+  }
+
+  async dispose(exitInfo: DapExit | undefined): Promise<void> {
+    if (this.closed || exitInfo) {
+      return;
+    }
+
+    await new Promise<void>((resolve) => {
+      this.socket.once("close", () => resolve());
+      this.socket.end();
+      this.socket.destroy();
+    });
   }
 }

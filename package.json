@@ -11,6 +11,8 @@
   },
   "scripts": {
     "build": "tsc --noEmit",
+    "compile": "tsc -p tsconfig.runtime.json",
+    "start": "npm run compile && node dist/index.js",
     "test": "vitest run"
   },
   "devDependencies": {
