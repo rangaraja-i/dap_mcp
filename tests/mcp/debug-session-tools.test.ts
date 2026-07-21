@@ -1,4 +1,5 @@
 import { describe, expect, test } from "vitest";
+import type { DebugProtocol } from "@vscode/debugprotocol";
 import type { DapExit } from "../../src/dap/client.js";
 import type {
   DebugAdapterConnection,
@@ -11,7 +12,13 @@ import {
 } from "../../src/mcp/debug-session-tools.js";
 
 class FakeAdapter implements DebugAdapterConnection {
+  private readonly eventListeners = new Set<(event: DebugProtocol.Event) => void>();
   private readonly exitListeners = new Set<(exit: DapExit) => void>();
+
+  onEvent(listener: (event: DebugProtocol.Event) => void): () => void {
+    this.eventListeners.add(listener);
+    return () => this.eventListeners.delete(listener);
+  }
 
   onExit(listener: (exit: DapExit) => void): () => void {
     this.exitListeners.add(listener);
@@ -19,6 +26,12 @@ class FakeAdapter implements DebugAdapterConnection {
   }
 
   async dispose(): Promise<void> {}
+
+  emitEvent(event: DebugProtocol.Event): void {
+    for (const listener of this.eventListeners) {
+      listener(event);
+    }
+  }
 }
 
 function createManager(): DebugSessionManager {
@@ -29,7 +42,9 @@ function createManager(): DebugSessionManager {
   });
 }
 
-function createStrategy(): LaunchStrategy<{ cwd: string }> {
+function createStrategy(
+  adapter: DebugAdapterConnection = new FakeAdapter(),
+): LaunchStrategy<{ cwd: string }> {
   return {
     id: "fake",
     metadata: {
@@ -62,7 +77,7 @@ function createStrategy(): LaunchStrategy<{ cwd: string }> {
       return config as { cwd: string };
     },
     async start() {
-      return { adapter: new FakeAdapter() };
+      return { adapter };
     },
   };
 }
@@ -164,16 +179,10 @@ describe("debug session MCP tool handlers", () => {
             }),
           }),
         }),
-        expect.objectContaining({
-          name: "validate_launch_config",
-          config: expect.objectContaining({
-            description: expect.stringContaining("JSON object"),
-            annotations: expect.objectContaining({
-              readOnlyHint: true,
-            }),
-          }),
-        }),
       ]),
+    );
+    expect(registered.map((tool) => tool.name)).not.toContain(
+      "validate_launch_config",
     );
   });
 
@@ -207,12 +216,17 @@ describe("debug session MCP tool handlers", () => {
     expect(tools.start_session.inputSchema.config.description).toContain(
       "get_launch_config_schema",
     );
+    expect(tools.start_session.description).toContain("compact");
+    expect(tools.start_session.inputSchema.detail.description).toContain("full");
     expect(tools.stop_session.annotations).toMatchObject({
       readOnlyHint: false,
       destructiveHint: true,
       idempotentHint: true,
     });
     expect(tools.get_debug_snapshot.description).toContain("paused");
+    expect(tools.get_debug_snapshot.inputSchema.detail.description).toContain(
+      "full",
+    );
   });
 
   test("get_launch_config_schema includes prerequisites when provided", async () => {
@@ -252,45 +266,6 @@ describe("debug session MCP tool handlers", () => {
     });
   });
 
-  test("validate_launch_config reports valid config without starting a session", async () => {
-    const handlers = createDebugSessionToolHandlers({
-      manager: createManager(),
-      strategies: { fake: createStrategy() },
-    });
-
-    const result = await handlers.validate_launch_config({
-      strategyId: "fake",
-      config: { cwd: "/workspace/app" },
-    });
-
-    expect(result.structuredContent).toEqual({
-      strategyId: "fake",
-      valid: true,
-    });
-    expect(await handlers.list_debug_sessions()).toMatchObject({
-      structuredContent: { sessions: [] },
-    });
-  });
-
-  test("validate_launch_config reports invalid config as structured data", async () => {
-    const handlers = createDebugSessionToolHandlers({
-      manager: createManager(),
-      strategies: { fake: createStrategy() },
-    });
-
-    const result = await handlers.validate_launch_config({
-      strategyId: "fake",
-      config: {},
-    });
-
-    expect(result.isError).toBeUndefined();
-    expect(result.structuredContent).toEqual({
-      strategyId: "fake",
-      valid: false,
-      error: "Fake launch config requires cwd",
-    });
-  });
-
   test("start_session validates config before creating a session", async () => {
     const handlers = createDebugSessionToolHandlers({
       manager: createManager(),
@@ -313,7 +288,7 @@ describe("debug session MCP tool handlers", () => {
     });
   });
 
-  test("start_session returns a session id and initial snapshot", async () => {
+  test("start_session returns compact session state by default", async () => {
     const handlers = createDebugSessionToolHandlers({
       manager: createManager(),
       strategies: { fake: createStrategy() },
@@ -325,14 +300,36 @@ describe("debug session MCP tool handlers", () => {
     });
 
     expect(result.isError).toBeUndefined();
-    expect(result.structuredContent).toMatchObject({
+    expect(result.structuredContent).toEqual({
       sessionId: "session-1",
+      strategyId: "fake",
+      state: "active",
+    });
+  });
+
+  test("start_session returns the full session snapshot when requested", async () => {
+    const handlers = createDebugSessionToolHandlers({
+      manager: createManager(),
+      strategies: { fake: createStrategy() },
+    });
+
+    const result = await handlers.start_session({
+      strategyId: "fake",
+      config: { cwd: "/workspace/app" },
+      detail: "full",
+    });
+
+    expect(result.isError).toBeUndefined();
+    expect(result.structuredContent).toMatchObject({
       session: {
         id: "session-1",
         strategyId: "fake",
         state: "active",
+        createdAt: 123,
+        updatedAt: 123,
       },
     });
+    expect(result.structuredContent).not.toHaveProperty("sessionId");
   });
 
   test("stop_session stops the selected session", async () => {
@@ -380,7 +377,55 @@ describe("debug session MCP tool handlers", () => {
     });
   });
 
-  test("get_debug_snapshot returns current state without extra traversal", async () => {
+  test("get_debug_snapshot returns compact runtime state and breakpoint counts by default", async () => {
+    const manager = createManager();
+    const adapter = new FakeAdapter();
+    const handlers = createDebugSessionToolHandlers({
+      manager,
+      strategies: { fake: createStrategy(adapter) },
+    });
+
+    await handlers.start_session({
+      strategyId: "fake",
+      config: { cwd: "/workspace/app" },
+    });
+    adapter.emitEvent({
+      seq: 1,
+      type: "event",
+      event: "stopped",
+      body: {
+        reason: "breakpoint",
+        threadId: 3,
+        hitBreakpointIds: [7],
+      },
+    } satisfies DebugProtocol.StoppedEvent);
+    manager.recordBreakpoints("session-1", "/workspace/app/src/AuthController.java", [
+      { id: 7, verified: true, line: 56 },
+      { id: 8, verified: false, line: 80 },
+    ]);
+
+    const result = await handlers.get_debug_snapshot({
+      sessionId: "session-1",
+    });
+
+    expect(result.structuredContent).toEqual({
+      sessionId: "session-1",
+      strategyId: "fake",
+      state: "active",
+      executionState: "paused",
+      activeThreadId: 3,
+      pauseReason: "breakpoint",
+      hitBreakpointIds: [7],
+      breakpoints: {
+        sources: 1,
+        total: 2,
+        verified: 1,
+        unverified: 1,
+      },
+    });
+  });
+
+  test("get_debug_snapshot returns full session state when requested", async () => {
     const handlers = createDebugSessionToolHandlers({
       manager: createManager(),
       strategies: { fake: createStrategy() },
@@ -390,16 +435,22 @@ describe("debug session MCP tool handlers", () => {
       strategyId: "fake",
       config: { cwd: "/workspace/app" },
     });
+
     const result = await handlers.get_debug_snapshot({
       sessionId: "session-1",
+      detail: "full",
     });
 
     expect(result.structuredContent).toMatchObject({
       session: {
         id: "session-1",
+        strategyId: "fake",
         state: "active",
+        createdAt: 123,
+        updatedAt: 123,
       },
     });
+    expect(result.structuredContent).not.toHaveProperty("sessionId");
   });
 
   test("invalid session ids return clear tool errors", async () => {
@@ -455,7 +506,6 @@ describe("registerDebugSessionTools", () => {
     expect(registered).toEqual([
       "list_launch_strategies",
       "get_launch_config_schema",
-      "validate_launch_config",
       "start_session",
       "stop_session",
       "list_debug_sessions",

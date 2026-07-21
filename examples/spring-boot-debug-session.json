@@ -1,0 +1,13 @@
+{
+  "strategyId": "spring-boot",
+  "config": {
+    "cwd": "/Users/ranga.r_int/Repos/twitter/twitter-backend/",
+    "mainClass": "com.example.twitter_backend.TwitterBackendApplication",
+    "projectName": "twitter-backend",
+    "args": ["--server.port=8081"],
+    "vmArgs": ["-Dspring.profiles.active=local"],
+    "env": {
+      "SPRING_OUTPUT_ANSI_ENABLED": "always"
+    }
+  }
+}

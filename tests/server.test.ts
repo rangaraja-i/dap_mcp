@@ -107,13 +107,11 @@ describe("AI editor MCP server wiring", () => {
     expect(registered).toEqual([
       "list_launch_strategies",
       "get_launch_config_schema",
-      "validate_launch_config",
       "start_session",
       "stop_session",
       "list_debug_sessions",
       "get_debug_snapshot",
       "set_breakpoints",
-      "remove_breakpoints",
       "list_breakpoints",
       "get_debug_events",
       "get_debug_output",
@@ -126,11 +124,9 @@ describe("AI editor MCP server wiring", () => {
       "get_threads",
       "get_stack_trace",
       "get_scopes",
-      "get_variables",
       "get_variables_batch",
       "inspect_paused_state",
-      "evaluate_expression",
-      "evaluate_expressions_batch",
+      "evaluate_at_pause",
       "get_exception_info",
     ]);
   });
@@ -170,10 +166,12 @@ describe("AI editor MCP server wiring", () => {
       await server.connect(serverTransport);
       await client.connect(clientTransport);
 
+      expect(client.getInstructions()).not.toContain("validate_launch_config");
       expect(client.getInstructions()).toContain(
         "wait_for_debug_event -> inspect_paused_state",
       );
-      expect(client.getInstructions()).toContain("evaluate_expression");
+      expect(client.getInstructions()).toContain("evaluate_at_pause");
+      expect(client.getInstructions()).not.toContain("evaluate_expression");
       expect(client.getInstructions()).toContain("logging notifications");
       expect(client.getInstructions()).toContain("breakpoints[].verified");
       expect(client.getInstructions()).toContain("array pagination");

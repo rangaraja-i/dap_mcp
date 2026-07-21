@@ -100,23 +100,32 @@ async function createStartedRuntime(
 }
 
 describe("debug runtime MCP tool handlers", () => {
-  test("sets, lists, and removes source breakpoints through DAP", async () => {
+  test("sets, lists, and clears source breakpoints through batch DAP requests", async () => {
     const { handlers, adapter } = await createStartedRuntime({
-      setBreakpoints: {
-        breakpoints: [{ id: 7, verified: true, line: 12 }],
+      setBreakpoints: (args) => {
+        const sourcePath = (args as DebugProtocol.SetBreakpointsArguments).source.path;
+        return {
+          breakpoints: sourcePath?.endsWith("App.java")
+            ? [{ id: 7, verified: true, line: 12 }]
+            : [],
+        };
       },
     });
 
     const setResult = await handlers.set_breakpoints({
       sessionId: "session-1",
-      sourcePath: "/workspace/app/src/App.java",
-      breakpoints: [{ line: 12 }],
+      sources: [
+        {
+          sourcePath: "/workspace/app/src/App.java",
+          breakpoints: [{ line: 12 }],
+        },
+        {
+          sourcePath: "/workspace/app/src/Other.java",
+          breakpoints: [],
+        },
+      ],
     });
     const listResult = await handlers.list_breakpoints({ sessionId: "session-1" });
-    const removeResult = await handlers.remove_breakpoints({
-      sessionId: "session-1",
-      sourcePath: "/workspace/app/src/App.java",
-    });
 
     expect(adapter.requests).toEqual([
       {
@@ -129,14 +138,24 @@ describe("debug runtime MCP tool handlers", () => {
       {
         command: "setBreakpoints",
         args: {
-          source: { path: "/workspace/app/src/App.java" },
+          source: { path: "/workspace/app/src/Other.java" },
           breakpoints: [],
         },
       },
     ]);
     expect(setResult.structuredContent).toEqual({
-      sourcePath: "/workspace/app/src/App.java",
-      breakpoints: [{ id: 7, verified: true, line: 12 }],
+      sources: {
+        "/workspace/app/src/App.java": {
+          requested: [12],
+          breakpoints: [{ id: 7, verified: true, line: 12 }],
+          verified: true,
+        },
+        "/workspace/app/src/Other.java": {
+          requested: [],
+          breakpoints: [],
+          verified: true,
+        },
+      },
     });
     expect(listResult.structuredContent).toEqual({
       breakpoints: [
@@ -146,9 +165,48 @@ describe("debug runtime MCP tool handlers", () => {
         },
       ],
     });
-    expect(removeResult.structuredContent).toEqual({
-      sourcePath: "/workspace/app/src/App.java",
-      breakpoints: [],
+  });
+
+  test("returns raw breakpoint payloads when full detail is requested", async () => {
+    const { handlers } = await createStartedRuntime({
+      setBreakpoints: {
+        breakpoints: [
+          {
+            id: 7,
+            verified: false,
+            line: 12,
+            message: "No executable code found",
+          },
+        ],
+      },
+    });
+
+    const result = await handlers.set_breakpoints({
+      sessionId: "session-1",
+      detail: "full",
+      sources: [
+        {
+          sourcePath: "/workspace/app/src/App.java",
+          breakpoints: [{ line: 12 }],
+        },
+      ],
+    });
+
+    expect(result.structuredContent).toEqual({
+      sources: [
+        {
+          sourcePath: "/workspace/app/src/App.java",
+          breakpoints: [
+            {
+              id: 7,
+              verified: false,
+              line: 12,
+              message: "No executable code found",
+            },
+          ],
+          verified: false,
+        },
+      ],
     });
   });
 
@@ -161,13 +219,17 @@ describe("debug runtime MCP tool handlers", () => {
 
     await handlers.set_breakpoints({
       sessionId: "session-1",
-      sourcePath: "/workspace/app/src/App.java",
-      breakpoints: [
+      sources: [
         {
-          line: 12,
-          condition: "user != null",
-          hitCondition: "3",
-          logMessage: "user={user.id}",
+          sourcePath: "/workspace/app/src/App.java",
+          breakpoints: [
+            {
+              line: 12,
+              condition: "user != null",
+              hitCondition: "3",
+              logMessage: "user={user.id}",
+            },
+          ],
         },
       ],
     });
@@ -193,8 +255,15 @@ describe("debug runtime MCP tool handlers", () => {
   test("normalizes breakpoint source paths against the session workspace", async () => {
     const { handlers, adapter } = await createStartedRuntime(
       {
-        setBreakpoints: {
-          breakpoints: [{ id: 7, verified: true, line: 12 }],
+        setBreakpoints: (args) => {
+          const breakpoints = (args as DebugProtocol.SetBreakpointsArguments)
+            .breakpoints;
+          return {
+            breakpoints:
+              breakpoints !== undefined && breakpoints.length > 0
+                ? [{ id: 7, verified: true, line: 12 }]
+                : [],
+          };
         },
       },
       { workspaceRoot: "/workspace/app" },
@@ -202,12 +271,16 @@ describe("debug runtime MCP tool handlers", () => {
 
     await handlers.set_breakpoints({
       sessionId: "session-1",
-      sourcePath: "/workspace/app/src/App.java",
-      breakpoints: [{ line: 12 }],
-    });
-    await handlers.remove_breakpoints({
-      sessionId: "session-1",
-      sourcePath: "src/App.java",
+      sources: [
+        {
+          sourcePath: "/workspace/app/src/App.java",
+          breakpoints: [{ line: 12 }],
+        },
+        {
+          sourcePath: "src/App.java",
+          breakpoints: [],
+        },
+      ],
     });
     const listResult = await handlers.list_breakpoints({ sessionId: "session-1" });
 
@@ -228,6 +301,60 @@ describe("debug runtime MCP tool handlers", () => {
       },
     ]);
     expect(listResult.structuredContent).toEqual({ breakpoints: [] });
+  });
+
+  test("returns per-source breakpoint errors without failing the whole batch", async () => {
+    const { handlers, adapter } = await createStartedRuntime({
+      setBreakpoints: (args) => {
+        const sourcePath = (args as DebugProtocol.SetBreakpointsArguments).source.path;
+        if (sourcePath?.endsWith("Broken.java")) {
+          return new Error("adapter rejected source");
+        }
+
+        return { breakpoints: [{ id: 7, verified: true, line: 12 }] };
+      },
+    });
+
+    const result = await handlers.set_breakpoints({
+      sessionId: "session-1",
+      sources: [
+        {
+          sourcePath: "/workspace/app/src/App.java",
+          breakpoints: [{ line: 12 }],
+        },
+        {
+          sourcePath: "/workspace/app/src/Broken.java",
+          breakpoints: [{ line: 20 }],
+        },
+      ],
+    });
+    const listResult = await handlers.list_breakpoints({ sessionId: "session-1" });
+
+    expect(result.isError).toBeUndefined();
+    expect(result.structuredContent).toEqual({
+      sources: {
+        "/workspace/app/src/App.java": {
+          requested: [12],
+          breakpoints: [{ id: 7, verified: true, line: 12 }],
+          verified: true,
+        },
+        "/workspace/app/src/Broken.java": {
+          requested: [20],
+          breakpoints: [],
+          verified: false,
+          error: "adapter rejected source",
+        },
+      },
+    });
+    expect(listResult.structuredContent).toEqual({
+      breakpoints: [
+        {
+          sourcePath: "/workspace/app/src/App.java",
+          breakpoints: [{ id: 7, verified: true, line: 12 }],
+        },
+      ],
+    });
+    expect(adapter.requests).toHaveLength(2);
   });
 
   test("maps execution controls to their DAP requests", async () => {
@@ -276,15 +403,24 @@ describe("debug runtime MCP tool handlers", () => {
       structuredContent: { scopes: [{ name: "Local", variablesReference: 100 }] },
     });
     await expect(
-      handlers.get_variables({
+      handlers.get_variables_batch({
         sessionId: "session-1",
-        variablesReference: 100,
-        start: 0,
-        count: 10,
+        references: [
+          {
+            variablesReference: 100,
+            start: 0,
+            count: 10,
+          },
+        ],
       }),
     ).resolves.toMatchObject({
       structuredContent: {
-        variables: [{ name: "value", value: "42", variablesReference: 0 }],
+        references: {
+          "100": {
+            range: { start: 0, count: 10 },
+            variables: [{ name: "value", value: "42" }],
+          },
+        },
       },
     });
     await expect(
@@ -321,11 +457,15 @@ describe("debug runtime MCP tool handlers", () => {
             },
     });
 
-    const result = await handlers.get_variables({
+    const result = await handlers.get_variables_batch({
       sessionId: "session-1",
-      variablesReference: 100,
-      start: 0,
-      count: 10,
+      references: [
+        {
+          variablesReference: 100,
+          start: 0,
+          count: 10,
+        },
+      ],
     });
 
     expect(adapter.requests).toEqual([
@@ -339,10 +479,15 @@ describe("debug runtime MCP tool handlers", () => {
       },
     ]);
     expect(result.structuredContent).toEqual({
-      variables: [
-        { name: "id", value: "42", variablesReference: 0 },
-        { name: "username", value: "ranga", variablesReference: 0 },
-      ],
+      references: {
+        "100": {
+          range: { start: 0, count: 10 },
+          variables: [
+            { name: "id", value: "42" },
+            { name: "username", value: "ranga" },
+          ],
+        },
+      },
     });
   });
 
@@ -506,6 +651,73 @@ describe("debug runtime MCP tool handlers", () => {
           id: 1,
           timestamp: 123,
           event: "stopped",
+          reason: "breakpoint",
+          threadId: 3,
+        },
+      },
+    });
+  });
+
+  test("compacts output debug events when waiting", async () => {
+    const { handlers, adapter } = await createStartedRuntime();
+
+    const wait = handlers.wait_for_debug_event({
+      sessionId: "session-1",
+      eventTypes: ["output"],
+      timeoutMs: 100,
+    });
+    setTimeout(() => {
+      adapter.emitEvent({
+        seq: 1,
+        type: "event",
+        event: "output",
+        body: {
+          category: "stdout",
+          output: "Started application\n",
+        },
+      } satisfies DebugProtocol.OutputEvent);
+    }, 0);
+
+    await expect(wait).resolves.toMatchObject({
+      structuredContent: {
+        event: {
+          id: 1,
+          timestamp: 123,
+          event: "output",
+          category: "stdout",
+          output: "Started application\n",
+        },
+      },
+    });
+  });
+
+  test("keeps raw debug event body when full detail is requested", async () => {
+    const { handlers, adapter } = await createStartedRuntime();
+
+    const wait = handlers.wait_for_debug_event({
+      sessionId: "session-1",
+      eventTypes: ["stopped"],
+      timeoutMs: 100,
+      detail: "full",
+    });
+    setTimeout(() => {
+      adapter.emitEvent({
+        seq: 1,
+        type: "event",
+        event: "stopped",
+        body: {
+          reason: "breakpoint",
+          threadId: 3,
+        },
+      } satisfies DebugProtocol.StoppedEvent);
+    }, 0);
+
+    await expect(wait).resolves.toMatchObject({
+      structuredContent: {
+        event: {
+          id: 1,
+          timestamp: 123,
+          event: "stopped",
           body: {
             reason: "breakpoint",
             threadId: 3,
@@ -541,20 +753,42 @@ describe("debug runtime MCP tool handlers", () => {
       { command: "variables", args: { variablesReference: 200 } },
     ]);
     expect(result.structuredContent).toEqual({
+      references: {
+        "100": {
+          variables: [{ name: "value", value: "100" }],
+        },
+        "200": {
+          variables: [],
+          error: "bad variables reference",
+        },
+      },
+    });
+  });
+
+  test("returns raw variable payloads when full detail is requested", async () => {
+    const { handlers } = await createStartedRuntime({
+      variables: {
+        variables: [{ name: "value", value: "42", variablesReference: 0 }],
+      },
+    });
+
+    const result = await handlers.get_variables_batch({
+      sessionId: "session-1",
+      detail: "full",
+      references: [{ variablesReference: 100 }],
+    });
+
+    expect(result.structuredContent).toEqual({
       results: [
         {
           variablesReference: 100,
-          variables: [{ name: "value", value: "100", variablesReference: 0 }],
-        },
-        {
-          variablesReference: 200,
-          error: "bad variables reference",
+          variables: [{ name: "value", value: "42", variablesReference: 0 }],
         },
       ],
     });
   });
 
-  test("inspects paused state with stack, scopes, variables, and shallow child expansion", async () => {
+  test("inspects paused state with compact frame and locals by default", async () => {
     const { handlers, adapter } = await createStartedRuntime({
       threads: { threads: [{ id: 3, name: "main" }] },
       stackTrace: {
@@ -618,6 +852,72 @@ describe("debug runtime MCP tool handlers", () => {
       { command: "variables", args: { variablesReference: 200, count: 10 } },
     ]);
     expect(result.structuredContent).toEqual({
+      sessionId: "session-1",
+      sessionState: "active",
+      executionState: "paused",
+      pauseReason: "breakpoint",
+      thread: { id: 3, name: "main" },
+      frame: {
+        id: 11,
+        name: "AuthController.login",
+        path: "/workspace/app/src/AuthController.java",
+        line: 56,
+      },
+      locals: [
+        {
+          scope: "Local",
+          name: "user",
+          value: "UserModel",
+          variablesReference: 101,
+          variables: [{ name: "id", value: "42" }],
+        },
+        {
+          scope: "Local",
+          name: "count",
+          value: "1",
+        },
+        {
+          scope: "Arguments",
+          name: "request",
+          value: "LoginRequest",
+        },
+      ],
+    });
+  });
+
+  test("returns the full paused-state payload when requested", async () => {
+    const { handlers, adapter } = await createStartedRuntime({
+      threads: { threads: [{ id: 3, name: "main" }] },
+      stackTrace: {
+        stackFrames: [
+          {
+            id: 11,
+            name: "AuthController.login",
+            line: 56,
+            source: { path: "/workspace/app/src/AuthController.java" },
+          },
+        ],
+      },
+      scopes: {
+        scopes: [{ name: "Local", variablesReference: 0 }],
+      },
+    });
+    adapter.emitEvent({
+      seq: 1,
+      type: "event",
+      event: "stopped",
+      body: {
+        reason: "breakpoint",
+        threadId: 3,
+      },
+    } satisfies DebugProtocol.StoppedEvent);
+
+    const result = await handlers.inspect_paused_state({
+      sessionId: "session-1",
+      detail: "full",
+    });
+
+    expect(result.structuredContent).toEqual({
       snapshot: expect.objectContaining({
         id: "session-1",
         runtime: {
@@ -641,32 +941,11 @@ describe("debug runtime MCP tool handlers", () => {
         line: 56,
         source: { path: "/workspace/app/src/AuthController.java" },
       },
-      scopes: [
-        {
-          name: "Local",
-          variablesReference: 100,
-          variables: [
-            {
-              name: "user",
-              value: "UserModel",
-              variablesReference: 101,
-              variables: [{ name: "id", value: "42", variablesReference: 0 }],
-            },
-            { name: "count", value: "1", variablesReference: 0 },
-          ],
-        },
-        {
-          name: "Arguments",
-          variablesReference: 200,
-          variables: [
-            { name: "request", value: "LoginRequest", variablesReference: 0 },
-          ],
-        },
-      ],
+      scopes: [{ name: "Local", variablesReference: 0, variables: [] }],
     });
   });
 
-  test("evaluates an expression against an explicit stack frame", async () => {
+  test("evaluates expressions against an explicit stack frame", async () => {
     const { handlers, adapter } = await createStartedRuntime({
       evaluate: {
         result: "ranga",
@@ -675,10 +954,10 @@ describe("debug runtime MCP tool handlers", () => {
       },
     });
 
-    const result = await handlers.evaluate_expression({
+    const result = await handlers.evaluate_at_pause({
       sessionId: "session-1",
       frameId: 11,
-      expression: "principal.getName()",
+      expressions: ["principal.getName()"],
     });
 
     expect(adapter.requests).toEqual([
@@ -692,13 +971,44 @@ describe("debug runtime MCP tool handlers", () => {
       },
     ]);
     expect(result.structuredContent).toEqual({
-      result: "ranga",
-      type: "java.lang.String",
-      variablesReference: 0,
+      results: [
+        {
+          expression: "principal.getName()",
+          result: "ranga",
+          type: "java.lang.String",
+        },
+      ],
     });
   });
 
-  test("resolves the active paused frame before evaluating when frameId is omitted", async () => {
+  test("keeps expandable evaluate handles", async () => {
+    const { handlers } = await createStartedRuntime({
+      evaluate: {
+        result: "User",
+        type: "com.example.User",
+        variablesReference: 123,
+      },
+    });
+
+    const result = await handlers.evaluate_at_pause({
+      sessionId: "session-1",
+      frameId: 11,
+      expressions: ["user"],
+    });
+
+    expect(result.structuredContent).toEqual({
+      results: [
+        {
+          expression: "user",
+          result: "User",
+          type: "com.example.User",
+          variablesReference: 123,
+        },
+      ],
+    });
+  });
+
+  test("resolves the active paused frame before evaluating expressions", async () => {
     const { handlers, adapter } = await createStartedRuntime({
       stackTrace: {
         stackFrames: [{ id: 11, name: "login", line: 56 }],
@@ -719,9 +1029,9 @@ describe("debug runtime MCP tool handlers", () => {
       },
     } satisfies DebugProtocol.StoppedEvent);
 
-    const result = await handlers.evaluate_expression({
+    const result = await handlers.evaluate_at_pause({
       sessionId: "session-1",
-      expression: "user.id",
+      expressions: ["user.id"],
     });
 
     expect(adapter.requests).toEqual([
@@ -736,13 +1046,17 @@ describe("debug runtime MCP tool handlers", () => {
       },
     ]);
     expect(result.structuredContent).toEqual({
-      result: "42",
-      type: "int",
-      variablesReference: 0,
+      results: [
+        {
+          expression: "user.id",
+          result: "42",
+          type: "int",
+        },
+      ],
     });
   });
 
-  test("evaluates multiple expressions with isolated errors", async () => {
+  test("evaluates paused-frame expressions with isolated errors", async () => {
     const { handlers, adapter } = await createStartedRuntime({
       evaluate: (args) => {
         const expression = (args as DebugProtocol.EvaluateArguments).expression;
@@ -756,7 +1070,7 @@ describe("debug runtime MCP tool handlers", () => {
       },
     });
 
-    const result = await handlers.evaluate_expressions_batch({
+    const result = await handlers.evaluate_at_pause({
       sessionId: "session-1",
       frameId: 11,
       expressions: ["user.id", "bad.call()", "principal.getName()"],
@@ -785,7 +1099,6 @@ describe("debug runtime MCP tool handlers", () => {
         {
           expression: "user.id",
           result: "42",
-          variablesReference: 0,
         },
         {
           expression: "bad.call()",
@@ -794,7 +1107,6 @@ describe("debug runtime MCP tool handlers", () => {
         {
           expression: "principal.getName()",
           result: "ranga",
-          variablesReference: 0,
         },
       ],
     });
@@ -825,7 +1137,6 @@ describe("registerDebugRuntimeTools", () => {
 
     expect(registered).toEqual([
       "set_breakpoints",
-      "remove_breakpoints",
       "list_breakpoints",
       "get_debug_events",
       "get_debug_output",
@@ -838,11 +1149,9 @@ describe("registerDebugRuntimeTools", () => {
       "get_threads",
       "get_stack_trace",
       "get_scopes",
-      "get_variables",
       "get_variables_batch",
       "inspect_paused_state",
-      "evaluate_expression",
-      "evaluate_expressions_batch",
+      "evaluate_at_pause",
       "get_exception_info",
     ]);
   });
@@ -874,30 +1183,61 @@ describe("registerDebugRuntimeTools", () => {
       },
     });
     expect(tools.set_breakpoints.description).toContain("verified");
-    expect(tools.set_breakpoints.inputSchema.sourcePath.description).toContain(
+    expect(tools.set_breakpoints.description).toContain("multiple");
+    expect(tools.set_breakpoints.description).toContain("compact");
+    expect(tools.set_breakpoints.inputSchema.sources.description).toContain(
+      "one or more source files",
+    );
+    expect(tools.set_breakpoints.inputSchema.detail.description).toContain(
+      "full",
+    );
+    const sourceEntry = tools.set_breakpoints.inputSchema.sources._def.type;
+    expect(sourceEntry.shape.sourcePath.description).toContain(
       "relative to the debug session workspace",
     );
-    expect(tools.set_breakpoints.inputSchema.breakpoints.description).toContain(
+    expect(sourceEntry.shape.breakpoints.description).toContain(
       "replaces all breakpoints",
     );
-    expect(tools.set_breakpoints.inputSchema.breakpoints.description).toContain(
+    expect(sourceEntry.shape.breakpoints.description).toContain(
       "condition",
     );
-    expect(tools.set_breakpoints.inputSchema.breakpoints.description).toContain(
+    expect(sourceEntry.shape.breakpoints.description).toContain(
       "logMessage",
     );
 
-    expect(tools.get_variables.description).toContain("variablesReference");
-    expect(
-      tools.get_variables.inputSchema.variablesReference.description,
-    ).toContain("get_scopes");
-    expect(tools.get_variables.inputSchema.start.description).toContain("arrays");
-    expect(tools.get_variables.inputSchema.count.description).toContain("arrays");
+    expect(tools.get_variables).toBeUndefined();
     expect(tools.inspect_paused_state.description).toContain("one call");
-    expect(tools.get_variables_batch.description).toContain("multiple");
-    expect(tools.evaluate_expression.description).toContain("getter");
-    expect(tools.evaluate_expressions_batch.description).toContain("side effects");
+    expect(tools.inspect_paused_state.description).toContain("compact");
+    expect(tools.inspect_paused_state.inputSchema.detail.description).toContain(
+      "compact",
+    );
+    expect(tools.get_variables_batch.description).toContain("one or more");
+    expect(tools.get_variables_batch.description).toContain("compact");
+    expect(tools.get_variables_batch.inputSchema.detail.description).toContain(
+      "full",
+    );
+    const variableReference =
+      tools.get_variables_batch.inputSchema.references._def.type;
+    expect(variableReference.shape.variablesReference.description).toContain(
+      "get_scopes",
+    );
+    expect(variableReference.shape.start.description).toContain("arrays");
+    expect(variableReference.shape.count.description).toContain("arrays");
+    expect(tools.evaluate_expression).toBeUndefined();
+    expect(tools.evaluate_expressions_batch).toBeUndefined();
+    expect(tools.evaluate_at_pause.description).toContain("active paused frame");
+    expect(tools.evaluate_at_pause.description).toContain("side effects");
+    expect(tools.evaluate_at_pause.inputSchema.expressions.description).toContain(
+      "one or more",
+    );
+    expect(tools.evaluate_at_pause.inputSchema.frameId.description).toContain(
+      "override",
+    );
     expect(tools.wait_for_debug_event.description).toContain("without polling");
+    expect(tools.wait_for_debug_event.description).toContain("compact");
+    expect(tools.wait_for_debug_event.inputSchema.detail.description).toContain(
+      "full",
+    );
     expect(tools.get_debug_events.description).toContain("event log");
     expect(tools.get_debug_output.description).toContain("output");
     expect(tools.get_threads.annotations).toMatchObject({
@@ -905,9 +1245,6 @@ describe("registerDebugRuntimeTools", () => {
       openWorldHint: false,
     });
     expect(tools.continue.description).toContain("threadId");
-    expect(tools.remove_breakpoints.annotations).toMatchObject({
-      destructiveHint: true,
-      idempotentHint: true,
-    });
+    expect(tools.remove_breakpoints).toBeUndefined();
   });
 });

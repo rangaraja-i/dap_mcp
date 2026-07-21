@@ -6,8 +6,10 @@ import type {
 import { z } from "zod";
 import type {
   DebugEventFilter,
+  DebugEventRecord,
   DebugOutputFilter,
   DebugSessionManager,
+  DebugSessionSnapshot,
   WaitForDebugEventOptions,
 } from "../debug/session-manager.js";
 import type { McpToolRegistrar } from "./debug-session-tools.js";
@@ -24,13 +26,14 @@ export interface ThreadInput extends SessionIdInput {
   threadId: number;
 }
 
-export interface SetBreakpointsInput extends SessionIdInput {
+export interface SourceBreakpointsInput {
   sourcePath: string;
   breakpoints: DebugProtocol.SourceBreakpoint[];
 }
 
-export interface RemoveBreakpointsInput extends SessionIdInput {
-  sourcePath: string;
+export interface SetBreakpointsInput extends SessionIdInput {
+  sources: SourceBreakpointsInput[];
+  detail?: "compact" | "full";
 }
 
 export interface StackTraceInput extends ThreadInput {
@@ -48,8 +51,6 @@ export interface VariableReferenceInput {
   count?: number;
 }
 
-export interface VariablesInput extends SessionIdInput, VariableReferenceInput {}
-
 export interface DebugEventsInput extends SessionIdInput, DebugEventFilter {}
 
 export interface DebugOutputInput extends SessionIdInput, DebugOutputFilter {}
@@ -58,10 +59,12 @@ export interface WaitForDebugEventInput extends SessionIdInput {
   eventTypes?: string[];
   afterEventId?: number;
   timeoutMs?: number;
+  detail?: "compact" | "full";
 }
 
 export interface VariablesBatchInput extends SessionIdInput {
   references: VariableReferenceInput[];
+  detail?: "compact" | "full";
 }
 
 export interface InspectPausedStateInput extends SessionIdInput {
@@ -70,27 +73,17 @@ export interface InspectPausedStateInput extends SessionIdInput {
   stackLevels?: number;
   maxVariablesPerScope?: number;
   expandDepth?: number;
+  detail?: "compact" | "full";
 }
 
-export interface EvaluateExpressionInput extends SessionIdInput {
-  expression: string;
-  frameId?: number;
-  threadId?: number;
-  frameIndex?: number;
-  context?: DebugProtocol.EvaluateArguments["context"];
-}
-
-export interface EvaluateExpressionsBatchInput extends SessionIdInput {
+export interface EvaluateAtPauseInput extends SessionIdInput {
   expressions: string[];
   frameId?: number;
-  threadId?: number;
-  frameIndex?: number;
   context?: DebugProtocol.EvaluateArguments["context"];
 }
 
 export interface DebugRuntimeToolHandlers {
   set_breakpoints(input: SetBreakpointsInput): Promise<CallToolResult>;
-  remove_breakpoints(input: RemoveBreakpointsInput): Promise<CallToolResult>;
   list_breakpoints(input: SessionIdInput): Promise<CallToolResult>;
   get_debug_events(input: DebugEventsInput): Promise<CallToolResult>;
   get_debug_output(input: DebugOutputInput): Promise<CallToolResult>;
@@ -103,13 +96,24 @@ export interface DebugRuntimeToolHandlers {
   get_threads(input: SessionIdInput): Promise<CallToolResult>;
   get_stack_trace(input: StackTraceInput): Promise<CallToolResult>;
   get_scopes(input: ScopesInput): Promise<CallToolResult>;
-  get_variables(input: VariablesInput): Promise<CallToolResult>;
   get_variables_batch(input: VariablesBatchInput): Promise<CallToolResult>;
   inspect_paused_state(input: InspectPausedStateInput): Promise<CallToolResult>;
-  evaluate_expression(input: EvaluateExpressionInput): Promise<CallToolResult>;
-  evaluate_expressions_batch(input: EvaluateExpressionsBatchInput): Promise<CallToolResult>;
+  evaluate_at_pause(input: EvaluateAtPauseInput): Promise<CallToolResult>;
   get_exception_info(input: ThreadInput): Promise<CallToolResult>;
 }
+
+type FullSetBreakpointsSource =
+  | {
+      sourcePath: string;
+      breakpoints: DebugProtocol.Breakpoint[];
+      verified: boolean;
+    }
+  | {
+      sourcePath: string;
+      error: string;
+    };
+
+type CompactSetBreakpointsSources = Record<string, Record<string, unknown>>;
 
 export function createDebugRuntimeToolHandlers(
   options: CreateDebugRuntimeToolHandlersOptions,
@@ -117,42 +121,62 @@ export function createDebugRuntimeToolHandlers(
   return {
     async set_breakpoints(input) {
       return runTool(async () => {
-        const sourcePath = options.manager.resolveSourcePath(
-          input.sessionId,
-          input.sourcePath,
-        );
-        const body = await options.manager.sendAdapterRequest<
-          DebugProtocol.SetBreakpointsArguments,
-          DebugProtocol.SetBreakpointsResponse["body"]
-        >(input.sessionId, "setBreakpoints", {
-          source: { path: sourcePath },
-          breakpoints: input.breakpoints,
-        });
-        const breakpoints = body?.breakpoints ?? [];
-        options.manager.recordBreakpoints(
-          input.sessionId,
-          sourcePath,
-          breakpoints,
-        );
-        return { sourcePath, breakpoints };
-      });
-    },
+        const sources: FullSetBreakpointsSource[] | CompactSetBreakpointsSources =
+          input.detail === "full"
+            ? []
+            : {};
 
-    async remove_breakpoints(input) {
-      return runTool(async () => {
-        const sourcePath = options.manager.resolveSourcePath(
-          input.sessionId,
-          input.sourcePath,
-        );
-        await options.manager.sendAdapterRequest<
-          DebugProtocol.SetBreakpointsArguments,
-          DebugProtocol.SetBreakpointsResponse["body"]
-        >(input.sessionId, "setBreakpoints", {
-          source: { path: sourcePath },
-          breakpoints: [],
-        });
-        options.manager.recordBreakpoints(input.sessionId, sourcePath, []);
-        return { sourcePath, breakpoints: [] };
+        for (const source of input.sources) {
+          const sourcePath = options.manager.resolveSourcePath(
+            input.sessionId,
+            source.sourcePath,
+          );
+          try {
+            const body = await options.manager.sendAdapterRequest<
+              DebugProtocol.SetBreakpointsArguments,
+              DebugProtocol.SetBreakpointsResponse["body"]
+            >(input.sessionId, "setBreakpoints", {
+              source: { path: sourcePath },
+              breakpoints: source.breakpoints,
+            });
+            const breakpoints = body?.breakpoints ?? [];
+            options.manager.recordBreakpoints(
+              input.sessionId,
+              sourcePath,
+              breakpoints,
+            );
+            const verified = breakpointsVerified(source.breakpoints, breakpoints);
+            if (Array.isArray(sources)) {
+              sources.push({
+                sourcePath,
+                breakpoints,
+                verified,
+              });
+            } else {
+              sources[sourcePath] = {
+                requested: requestedBreakpointLines(source.breakpoints),
+                breakpoints: breakpoints.map(compactBreakpoint),
+                verified,
+              };
+            }
+          } catch (error) {
+            if (Array.isArray(sources)) {
+              sources.push({
+                sourcePath,
+                error: errorMessage(error),
+              });
+            } else {
+              sources[sourcePath] = {
+                requested: requestedBreakpointLines(source.breakpoints),
+                breakpoints: [],
+                verified: false,
+                error: errorMessage(error),
+              };
+            }
+          }
+        }
+
+        return { sources };
       });
     },
 
@@ -190,7 +214,7 @@ export function createDebugRuntimeToolHandlers(
           input.sessionId,
           waitOptions,
         );
-        return { event };
+        return { event: input.detail === "full" ? event : compactDebugEvent(event) };
       });
     },
 
@@ -256,22 +280,10 @@ export function createDebugRuntimeToolHandlers(
       });
     },
 
-    async get_variables(input) {
-      return runTool(async () => {
-        const args = variablesArguments(input);
-
-        const body = await sendVariablesRequest(
-          options.manager,
-          input.sessionId,
-          args,
-        );
-        return body ?? {};
-      });
-    },
-
     async get_variables_batch(input) {
       return runTool(async () => {
         const results = [];
+        const references: Record<string, Record<string, unknown>> = {};
         for (const reference of input.references) {
           const args = variablesArguments(reference);
           try {
@@ -280,42 +292,44 @@ export function createDebugRuntimeToolHandlers(
               input.sessionId,
               args,
             );
-            results.push({
-              variablesReference: reference.variablesReference,
-              variables: body?.variables ?? [],
-            });
+            const variables = body?.variables ?? [];
+            if (input.detail === "full") {
+              results.push({
+                variablesReference: reference.variablesReference,
+                variables,
+              });
+            } else {
+              references[String(reference.variablesReference)] =
+                compactVariablesBatchResult(reference, variables);
+            }
           } catch (error) {
-            results.push({
-              variablesReference: reference.variablesReference,
-              error: variablesErrorMessage(error, args),
-            });
+            const message = variablesErrorMessage(error, args);
+            if (input.detail === "full") {
+              results.push({
+                variablesReference: reference.variablesReference,
+                error: message,
+              });
+            } else {
+              references[String(reference.variablesReference)] =
+                compactVariablesBatchError(reference, message);
+            }
           }
         }
 
-        return { results };
+        return input.detail === "full" ? { results } : { references };
       });
     },
 
     async inspect_paused_state(input) {
-      return runTool(async () => inspectPausedState(options.manager, input));
-    },
-
-    async evaluate_expression(input) {
       return runTool(async () => {
-        const frameId = await resolveEvaluationFrameId(options.manager, input);
-        const body = await options.manager.sendAdapterRequest<
-          DebugProtocol.EvaluateArguments,
-          DebugProtocol.EvaluateResponse["body"]
-        >(input.sessionId, "evaluate", {
-          expression: input.expression,
-          frameId,
-          context: input.context ?? "watch",
-        });
-        return body ?? {};
+        const pausedState = await inspectPausedState(options.manager, input);
+        return input.detail === "full"
+          ? fullPausedState(pausedState)
+          : compactPausedState(pausedState);
       });
     },
 
-    async evaluate_expressions_batch(input) {
+    async evaluate_at_pause(input) {
       return runTool(async () => {
         const frameId = await resolveEvaluationFrameId(options.manager, input);
         const results = [];
@@ -329,7 +343,7 @@ export function createDebugRuntimeToolHandlers(
               frameId,
               context: input.context ?? "watch",
             });
-            results.push({ expression, ...(body ?? {}) });
+            results.push(compactEvaluateResult(expression, body));
           } catch (error) {
             results.push({ expression, error: errorMessage(error) });
           }
@@ -360,7 +374,7 @@ export function registerDebugRuntimeTools(
   register(server, "set_breakpoints", handlers.set_breakpoints, {
     title: "Set Breakpoints",
     description:
-      "Set or replace all breakpoints for one source file. Check returned breakpoints[].verified; a returned sourcePath only confirms path resolution.",
+      "Set or replace all breakpoints for multiple source files. Empty breakpoints clears that source. Returns compact per-source verified breakpoint summaries by default; use detail=full for raw DAP breakpoints.",
     annotations: {
       readOnlyHint: false,
       destructiveHint: true,
@@ -369,29 +383,19 @@ export function registerDebugRuntimeTools(
     },
     inputSchema: {
       sessionId: sessionIdSchema,
-      sourcePath: sourcePathSchema,
-      breakpoints: sourceBreakpointsSchema,
-    },
-  });
-  register(server, "remove_breakpoints", handlers.remove_breakpoints, {
-    title: "Remove Breakpoints",
-    description:
-      "Remove all breakpoints for one source file. Use the same source file path form or any path that resolves to the same session workspace file.",
-    annotations: {
-      readOnlyHint: false,
-      destructiveHint: true,
-      idempotentHint: true,
-      openWorldHint: false,
-    },
-    inputSchema: {
-      sessionId: sessionIdSchema,
-      sourcePath: sourcePathSchema,
+      sources: sourceBreakpointSetsSchema,
+      detail: z
+        .enum(["compact", "full"])
+        .optional()
+        .describe(
+          "Output detail level. Defaults to compact; full returns raw DAP breakpoint objects.",
+        ),
     },
   });
   register(server, "list_breakpoints", handlers.list_breakpoints, {
     title: "List Breakpoints",
     description:
-      "List breakpoints recorded for a debug session. Use this after set_breakpoints or remove_breakpoints to inspect current debugger state.",
+      "List breakpoints recorded for a debug session. Use this after set_breakpoints to inspect current debugger state.",
     annotations: readOnlyAnnotations,
     inputSchema: {
       sessionId: sessionIdSchema,
@@ -414,7 +418,7 @@ export function registerDebugRuntimeTools(
   register(server, "wait_for_debug_event", handlers.wait_for_debug_event, {
     title: "Wait For Debug Event",
     description:
-      "Wait for a matching DAP event without polling snapshots. Useful for waiting until a breakpoint hit emits a stopped event.",
+      "Wait for a matching DAP event without polling snapshots. Returns compact event output by default; use detail=full for the raw event body.",
     annotations: readOnlyAnnotations,
     inputSchema: waitForDebugEventSchema,
   });
@@ -485,7 +489,7 @@ export function registerDebugRuntimeTools(
   register(server, "get_scopes", handlers.get_scopes, {
     title: "Get Scopes",
     description:
-      "Return variable scopes for a stack frame. Use a frameId returned by get_stack_trace; scope variablesReference values are inputs for get_variables.",
+      "Return variable scopes for a stack frame. Use a frameId returned by get_stack_trace; scope variablesReference values are inputs for get_variables_batch.",
     annotations: readOnlyAnnotations,
     inputSchema: {
       sessionId: sessionIdSchema,
@@ -495,41 +499,10 @@ export function registerDebugRuntimeTools(
         .describe("Stack frame id returned by get_stack_trace."),
     },
   });
-  register(server, "get_variables", handlers.get_variables, {
-    title: "Get Variables",
-    description:
-      "Return variables for an opaque variablesReference discovered from get_scopes or a previous get_variables response.",
-    annotations: readOnlyAnnotations,
-    inputSchema: {
-      sessionId: sessionIdSchema,
-      variablesReference: z
-        .number()
-        .int()
-        .describe(
-          "Opaque variablesReference returned by get_scopes or a previous get_variables response.",
-        ),
-      start: z
-        .number()
-        .int()
-        .nonnegative()
-        .optional()
-        .describe(
-          "Optional zero-based variable offset. Only use for arrays; omit when expanding objects.",
-        ),
-      count: z
-        .number()
-        .int()
-        .positive()
-        .optional()
-        .describe(
-          "Optional maximum number of variables to return. Only use for arrays; omit when expanding objects.",
-        ),
-    },
-  });
   register(server, "get_variables_batch", handlers.get_variables_batch, {
     title: "Get Variables Batch",
     description:
-      "Return variables for multiple opaque variablesReference values in one call. Each reference returns either variables or an isolated error.",
+      "Return variables for one or more opaque variablesReference values in one call. Returns compact reference-keyed output by default; use detail=full for raw DAP variables.",
     annotations: readOnlyAnnotations,
     inputSchema: {
       sessionId: sessionIdSchema,
@@ -537,12 +510,18 @@ export function registerDebugRuntimeTools(
         .array(variablesReferenceSchema)
         .min(1)
         .describe("One or more variablesReference requests to fetch."),
+      detail: z
+        .enum(["compact", "full"])
+        .optional()
+        .describe(
+          "Output detail level. Defaults to compact; full returns raw DAP variable objects.",
+        ),
     },
   });
   register(server, "inspect_paused_state", handlers.inspect_paused_state, {
     title: "Inspect Paused State",
     description:
-      "Inspect the selected paused thread, stack frame, scopes, and local variables in one call. Prefer this over manually chaining threads, stackTrace, scopes, and variables.",
+      "Inspect the selected paused thread, stack frame, scopes, and local variables in one call. Defaults to compact output; use detail=full only when raw DAP/session detail is needed.",
     annotations: readOnlyAnnotations,
     inputSchema: {
       sessionId: sessionIdSchema,
@@ -575,37 +554,21 @@ export function registerDebugRuntimeTools(
         .describe(
           "Child variable expansion depth. Use 0 for only scope variables; defaults to 0.",
         ),
+      detail: z
+        .enum(["compact", "full"])
+        .optional()
+        .describe(
+          "Output detail level. Defaults to compact; full returns the raw snapshot, stack frames, frame, and scopes.",
+        ),
     },
   });
-  register(server, "evaluate_expression", handlers.evaluate_expression, {
-    title: "Evaluate Expression",
+  register(server, "evaluate_at_pause", handlers.evaluate_at_pause, {
+    title: "Evaluate At Pause",
     description:
-      "Evaluate one debugger expression in a stack frame. Expressions can call getters or methods; prefer side-effect-free field/property reads when possible.",
+      "Evaluate one or more expressions against the active paused frame. Optional frameId can override frame resolution. Expressions may cause side effects if they call getters or methods, so prefer field/property reads.",
     annotations: readOnlyAnnotations,
-    inputSchema: evaluateExpressionSchema,
+    inputSchema: evaluateAtPauseSchema,
   });
-  register(
-    server,
-    "evaluate_expressions_batch",
-    handlers.evaluate_expressions_batch,
-    {
-      title: "Evaluate Expressions Batch",
-      description:
-        "Evaluate multiple expressions in one stack frame. Each expression returns either a result or an isolated error; expressions may have side effects if they call getters or methods.",
-      annotations: readOnlyAnnotations,
-      inputSchema: {
-        sessionId: sessionIdSchema,
-        expressions: z
-          .array(z.string().min(1))
-          .min(1)
-          .describe("Expressions to evaluate in the selected frame."),
-        frameId: evaluateExpressionSchema.frameId,
-        threadId: evaluateExpressionSchema.threadId,
-        frameIndex: evaluateExpressionSchema.frameIndex,
-        context: evaluateExpressionSchema.context,
-      },
-    },
-  );
   register(server, "get_exception_info", handlers.get_exception_info, {
     title: "Get Exception Info",
     description:
@@ -633,6 +596,17 @@ const sourceBreakpointsSchema = z
   )
   .describe(
     "Breakpoints for this source file; set_breakpoints replaces all breakpoints for the sourcePath. Extra DAP fields such as condition, hitCondition, and logMessage are passed through.",
+  );
+const sourceBreakpointSetsSchema = z
+  .array(
+    z.object({
+      sourcePath: sourcePathSchema,
+      breakpoints: sourceBreakpointsSchema,
+    }),
+  )
+  .min(1)
+  .describe(
+    "Breakpoint sets for one or more source files. Each source replaces all breakpoints for that file; an empty breakpoints array clears that file.",
   );
 const threadIdSchema = z
   .number()
@@ -683,44 +657,38 @@ const waitForDebugEventSchema = {
     .positive()
     .optional()
     .describe("Maximum wait in milliseconds. Defaults to 30000."),
-};
-const evaluateExpressionSchema = {
-  sessionId: sessionIdSchema,
-  expression: z
-    .string()
-    .min(1)
+  detail: z
+    .enum(["compact", "full"])
+    .optional()
     .describe(
-      "Debugger expression to evaluate. Prefer side-effect-free field/property reads.",
+      "Output detail level. Defaults to compact; full returns the raw event body.",
     ),
+};
+const evaluateContextSchema = z
+  .enum(["watch", "repl", "hover", "clipboard", "variables"])
+  .optional()
+  .describe("DAP evaluate context. Defaults to watch.");
+const evaluateAtPauseSchema = {
+  sessionId: sessionIdSchema,
+  expressions: z
+    .array(z.string().min(1))
+    .min(1)
+    .describe("one or more expressions to evaluate at the active paused frame."),
   frameId: z
     .number()
     .int()
     .optional()
     .describe(
-      "Optional stack frame id returned by get_stack_trace or inspect_paused_state.",
+      "Optional stack frame id to override active paused frame resolution.",
     ),
-  threadId: threadIdSchema
-    .optional()
-    .describe(
-      "Optional thread id used to resolve the top stack frame when frameId is omitted.",
-    ),
-  frameIndex: z
-    .number()
-    .int()
-    .nonnegative()
-    .optional()
-    .describe("Zero-based stack frame index to use when frameId is omitted."),
-  context: z
-    .enum(["watch", "repl", "hover", "clipboard", "variables"])
-    .optional()
-    .describe("DAP evaluate context. Defaults to watch."),
+  context: evaluateContextSchema,
 };
 const variablesReferenceSchema = z.object({
   variablesReference: z
     .number()
     .int()
     .describe(
-      "Opaque variablesReference returned by get_scopes or a previous get_variables response.",
+      "Opaque variablesReference returned by get_scopes, inspect_paused_state, or a previous variable response.",
     ),
   start: z
     .number()
@@ -780,6 +748,96 @@ function sendThreadRequest(
   });
 }
 
+function breakpointsVerified(
+  requested: DebugProtocol.SourceBreakpoint[],
+  breakpoints: DebugProtocol.Breakpoint[],
+): boolean {
+  if (requested.length === 0) {
+    return breakpoints.length === 0;
+  }
+
+  return (
+    breakpoints.length > 0 &&
+    breakpoints.every((breakpoint) => breakpoint.verified)
+  );
+}
+
+function requestedBreakpointLines(
+  breakpoints: DebugProtocol.SourceBreakpoint[],
+): number[] {
+  return breakpoints.map((breakpoint) => breakpoint.line);
+}
+
+function compactBreakpoint(
+  breakpoint: DebugProtocol.Breakpoint,
+): Record<string, unknown> {
+  return omitUndefined({
+    id: breakpoint.id,
+    verified: breakpoint.verified,
+    message: breakpoint.message,
+    line: breakpoint.line,
+    column: breakpoint.column,
+    endLine: breakpoint.endLine,
+    endColumn: breakpoint.endColumn,
+    sourcePath: breakpoint.source?.path,
+    sourceName: breakpoint.source?.name,
+  });
+}
+
+function compactDebugEvent(event: DebugEventRecord): Record<string, unknown> {
+  const compact = omitUndefined({
+    id: event.id,
+    timestamp: event.timestamp,
+    event: event.event,
+  });
+  if (!isRecord(event.body)) {
+    return compact;
+  }
+
+  if (event.event === "stopped") {
+    return {
+      ...compact,
+      ...pickDefined(event.body, [
+        "reason",
+        "threadId",
+        "hitBreakpointIds",
+        "text",
+        "description",
+        "allThreadsStopped",
+      ]),
+    };
+  }
+
+  if (event.event === "output") {
+    return {
+      ...compact,
+      ...pickDefined(event.body, [
+        "category",
+        "output",
+        "source",
+        "line",
+        "column",
+      ]),
+    };
+  }
+
+  if (event.event === "continued") {
+    return {
+      ...compact,
+      ...pickDefined(event.body, ["threadId", "allThreadsContinued"]),
+    };
+  }
+
+  if (event.event === "thread") {
+    return {
+      ...compact,
+      ...pickDefined(event.body, ["reason", "threadId"]),
+    };
+  }
+
+  return compact;
+}
+
 async function sendVariablesRequest(
   manager: DebugSessionManager,
   sessionId: string,
@@ -804,10 +862,23 @@ async function sendVariablesRequest(
   }
 }
 
+interface PausedScope extends DebugProtocol.Scope {
+  variables: Array<Record<string, unknown>>;
+  error?: string;
+}
+
+interface PausedStatePayload {
+  snapshot: DebugSessionSnapshot;
+  thread: { id: number; name?: string };
+  stackFrames: DebugProtocol.StackFrame[];
+  frame: DebugProtocol.StackFrame;
+  scopes: PausedScope[];
+}
+
 async function inspectPausedState(
   manager: DebugSessionManager,
   input: InspectPausedStateInput,
-): Promise<Record<string, unknown>> {
+): Promise<PausedStatePayload> {
   const snapshot = manager.getSession(input.sessionId);
   if (snapshot === undefined) {
     throw new Error(`Debug session not found: ${input.sessionId}`);
@@ -847,7 +918,7 @@ async function inspectPausedState(
   >(input.sessionId, "scopes", {
     frameId: frame.id,
   });
-  const scopes = [];
+  const scopes: PausedScope[] = [];
   for (const scope of scopesBody?.scopes ?? []) {
     if (scope.variablesReference <= 0) {
       scopes.push({ ...scope, variables: [] });
@@ -881,6 +952,147 @@ async function inspectPausedState(
   }
 
   return { snapshot, thread, stackFrames, frame, scopes };
+}
+
+function compactPausedState(payload: PausedStatePayload): Record<string, unknown> {
+  const runtime = payload.snapshot.runtime;
+
+  return omitUndefined({
+    sessionId: payload.snapshot.id,
+    sessionState: payload.snapshot.state,
+    executionState: runtime?.executionState,
+    pauseReason: runtime?.pauseReason,
+    hitBreakpointIds: runtime?.hitBreakpointIds,
+    exception: runtime?.exception,
+    thread: compactThread(payload.thread),
+    frame: compactStackFrame(payload.frame),
+    locals: compactLocals(payload.scopes),
+  });
+}
+
+function fullPausedState(payload: PausedStatePayload): Record<string, unknown> {
+  return {
+    snapshot: payload.snapshot,
+    thread: payload.thread,
+    stackFrames: payload.stackFrames,
+    frame: payload.frame,
+    scopes: payload.scopes,
+  };
+}
+
+function compactThread(
+  thread: { id: number; name?: string },
+): Record<string, unknown> {
+  return omitUndefined({
+    id: thread.id,
+    name: thread.name,
+  });
+}
+
+function compactStackFrame(frame: DebugProtocol.StackFrame): Record<string, unknown> {
+  return omitUndefined({
+    id: frame.id,
+    name: frame.name,
+    path: frame.source?.path,
+    sourceName: frame.source?.name,
+    line: frame.line,
+    column: frame.column,
+  });
+}
+
+function compactLocals(scopes: PausedScope[]): Array<Record<string, unknown>> {
+  const locals: Array<Record<string, unknown>> = [];
+
+  for (const scope of scopes) {
+    if (scope.error !== undefined) {
+      locals.push(
+        omitUndefined({
+          scope: scope.name,
+          variablesReference: scope.variablesReference,
+          error: scope.error,
+        }),
+      );
+      continue;
+    }
+
+    for (const variable of scope.variables) {
+      locals.push({
+        scope: scope.name,
+        ...compactVariable(variable),
+      });
+    }
+  }
+
+  return locals;
+}
+
+function compactVariablesBatchResult(
+  reference: VariableReferenceInput,
+  variables: DebugProtocol.Variable[],
+): Record<string, unknown> {
+  return omitUndefined({
+    range: variableRange(reference),
+    variables: variables.map((variable) => compactVariable({ ...variable })),
+  });
+}
+
+function compactVariablesBatchError(
+  reference: VariableReferenceInput,
+  error: string,
+): Record<string, unknown> {
+  return omitUndefined({
+    range: variableRange(reference),
+    variables: [],
+    error,
+  });
+}
+
+function variableRange(reference: VariableReferenceInput): Record<string, unknown> | undefined {
+  const range = omitUndefined({
+    start: reference.start,
+    count: reference.count,
+  });
+
+  return Object.keys(range).length > 0 ? range : undefined;
+}
+
+function compactVariable(variable: Record<string, unknown>): Record<string, unknown> {
+  const variablesReference =
+    typeof variable.variablesReference === "number" &&
+    variable.variablesReference > 0
+      ? variable.variablesReference
+      : undefined;
+  const compact = omitUndefined({
+    name: variable.name,
+    value: variable.value,
+    type: variable.type,
+    variablesReference,
+    evaluateName: variable.evaluateName,
+    namedVariables: variable.namedVariables,
+    indexedVariables: variable.indexedVariables,
+    presentationHint: variable.presentationHint,
+    error: variable.error,
+  });
+
+  if (Array.isArray(variable.variables)) {
+    compact.variables = variable.variables
+      .filter((child): child is Record<string, unknown> => isRecord(child))
+      .map((child) => compactVariable(child));
+  }
+
+  return compact;
+}
+
+function compactEvaluateResult(
+  expression: string,
+  body: DebugProtocol.EvaluateResponse["body"] | undefined,
+): Record<string, unknown> {
+  const result: Record<string, unknown> = { expression, ...(body ?? {}) };
+  if (result.variablesReference === 0) {
+    delete result.variablesReference;
+  }
+
+  return result;
 }
 
 async function resolveEvaluationFrameId(
@@ -1016,6 +1228,29 @@ function variablesErrorMessage(
   }
 
   return errorMessage(error);
+}
+
+function omitUndefined(
+  input: Record<string, unknown>,
+): Record<string, unknown> {
+  return Object.fromEntries(
+    Object.entries(input).filter(([, value]) => value !== undefined),
+  );
+}
+
+function pickDefined(
+  input: Record<string, unknown>,
+  keys: string[],
+): Record<string, unknown> {
+  return Object.fromEntries(
+    keys
+      .filter((key) => input[key] !== undefined)
+      .map((key) => [key, input[key]]),
+  );
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 async function runTool(

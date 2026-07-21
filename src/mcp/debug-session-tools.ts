@@ -5,6 +5,7 @@ import type {
 import { z } from "zod";
 import type {
   DebugSessionManager,
+  DebugSessionSnapshot,
   LaunchStrategy,
   LaunchStrategyRegistry,
 } from "../debug/session-manager.js";
@@ -17,6 +18,7 @@ export interface CreateDebugSessionToolHandlersOptions {
 export interface StartSessionInput {
   strategyId: string;
   config?: unknown;
+  detail?: "compact" | "full";
 }
 
 export interface StrategyIdInput {
@@ -25,6 +27,10 @@ export interface StrategyIdInput {
 
 export interface SessionIdInput {
   sessionId: string;
+}
+
+export interface GetDebugSnapshotInput extends SessionIdInput {
+  detail?: "compact" | "full";
 }
 
 interface LaunchStrategySummary {
@@ -38,11 +44,10 @@ interface LaunchStrategySummary {
 export interface DebugSessionToolHandlers {
   list_launch_strategies(): Promise<CallToolResult>;
   get_launch_config_schema(input: StrategyIdInput): Promise<CallToolResult>;
-  validate_launch_config(input: StartSessionInput): Promise<CallToolResult>;
   start_session(input: StartSessionInput): Promise<CallToolResult>;
   stop_session(input: SessionIdInput): Promise<CallToolResult>;
   list_debug_sessions(): Promise<CallToolResult>;
-  get_debug_snapshot(input: SessionIdInput): Promise<CallToolResult>;
+  get_debug_snapshot(input: GetDebugSnapshotInput): Promise<CallToolResult>;
 }
 
 export interface McpToolRegistrar {
@@ -96,24 +101,6 @@ export function createDebugSessionToolHandlers(
       return toolSuccess(toStrategyConfigSchema(strategy));
     },
 
-    async validate_launch_config(input) {
-      const strategy = options.strategies[input.strategyId];
-      if (!strategy) {
-        return toolError(`Unknown debug launch strategy: ${input.strategyId}`);
-      }
-
-      try {
-        strategy.validateConfig(readConfig(input));
-        return toolSuccess({ strategyId: strategy.id, valid: true });
-      } catch (error) {
-        return toolSuccess({
-          strategyId: strategy.id,
-          valid: false,
-          error: errorMessage(error),
-        });
-      }
-    },
-
     async start_session(input) {
       const strategy = options.strategies[input.strategyId];
       if (!strategy) {
@@ -123,7 +110,11 @@ export function createDebugSessionToolHandlers(
       try {
         const config = strategy.validateConfig(readConfig(input));
         const session = await options.manager.startSession(strategy, config);
-        return toolSuccess({ sessionId: session.id, session });
+        return toolSuccess(
+          input.detail === "full"
+            ? { session }
+            : compactStartedSession(session),
+        );
       } catch (error) {
         return toolError(errorMessage(error));
       }
@@ -148,7 +139,9 @@ export function createDebugSessionToolHandlers(
         return toolError(`Debug session not found: ${input.sessionId}`);
       }
 
-      return toolSuccess({ session });
+      return toolSuccess(
+        input.detail === "full" ? { session } : compactDebugSnapshot(session),
+      );
     },
   };
 }
@@ -182,28 +175,20 @@ export function registerDebugSessionTools(
     handlers.get_launch_config_schema,
   );
   server.registerTool(
-    "validate_launch_config",
-    {
-      title: "Validate Launch Config",
-      description:
-        "Validate a strategy JSON object config without starting a debug adapter.",
-      inputSchema: {
-        strategyId: strategyIdSchema,
-        config: launchConfigSchema.optional(),
-      },
-      annotations: readOnlyAnnotations,
-    },
-    handlers.validate_launch_config,
-  );
-  server.registerTool(
     "start_session",
     {
       title: "Start Debug Session",
       description:
-        "Start a debug session using a launch strategy and JSON object config. Call list_launch_strategies and get_launch_config_schema first when choosing the config shape.",
+        "Start a debug session using a launch strategy and JSON object config. Returns compact session state by default; use detail=full for the full session snapshot.",
       inputSchema: {
         strategyId: strategyIdSchema,
         config: launchConfigSchema.optional(),
+        detail: z
+          .enum(["compact", "full"])
+          .optional()
+          .describe(
+            "Output detail level. Defaults to compact; full returns the complete session snapshot.",
+          ),
       },
       annotations: {
         readOnlyHint: false,
@@ -246,9 +231,15 @@ export function registerDebugSessionTools(
     {
       title: "Get Debug Snapshot",
       description:
-        "Return the current snapshot for a debug session, including paused thread state, breakpoint state, and failure details when available.",
+        "Return the current snapshot for a debug session. Defaults to compact session state, paused/running runtime state, and breakpoint counts; use detail=full for the complete session snapshot.",
       inputSchema: {
         sessionId: sessionIdSchema,
+        detail: z
+          .enum(["compact", "full"])
+          .optional()
+          .describe(
+            "Output detail level. Defaults to compact; full returns the complete session snapshot.",
+          ),
       },
       annotations: readOnlyAnnotations,
     },
@@ -285,6 +276,66 @@ function toStrategyConfigSchema(strategy: LaunchStrategy<any>): Record<string, u
   }
 
   return schema;
+}
+
+function compactStartedSession(
+  session: DebugSessionSnapshot,
+): Record<string, unknown> {
+  return omitUndefined({
+    sessionId: session.id,
+    strategyId: session.strategyId,
+    state: session.state,
+    workspaceRoot: session.workspaceRoot,
+  });
+}
+
+function compactDebugSnapshot(
+  session: DebugSessionSnapshot,
+): Record<string, unknown> {
+  return omitUndefined({
+    ...compactStartedSession(session),
+    failureReason: session.failureReason,
+    executionState: session.runtime?.executionState,
+    activeThreadId: session.runtime?.activeThreadId,
+    pauseReason: session.runtime?.pauseReason,
+    hitBreakpointIds: session.runtime?.hitBreakpointIds,
+    exception: session.runtime?.exception,
+    breakpoints: breakpointSummary(session),
+  });
+}
+
+function breakpointSummary(
+  session: DebugSessionSnapshot,
+): Record<string, number> | undefined {
+  if (session.breakpoints === undefined) {
+    return undefined;
+  }
+
+  let total = 0;
+  let verified = 0;
+  for (const source of session.breakpoints) {
+    for (const breakpoint of source.breakpoints) {
+      total += 1;
+      if (breakpoint.verified === true) {
+        verified += 1;
+      }
+    }
+  }
+
+  return {
+    sources: session.breakpoints.length,
+    total,
+    verified,
+    unverified: total - verified,
+  };
+}
+
+function omitUndefined(
+  input: Record<string, unknown>,
+): Record<string, unknown> {
+  return Object.fromEntries(
+    Object.entries(input).filter(([, value]) => value !== undefined),
+  );
 }
 
 function toolSuccess(data: Record<string, unknown>): CallToolResult {

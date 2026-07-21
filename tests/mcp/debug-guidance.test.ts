@@ -100,7 +100,8 @@ describe("debug guidance prompts", () => {
       sessionId: "session-1",
     });
     expect(JSON.stringify(inspectPrompt)).toContain("array pagination");
-    expect(JSON.stringify(inspectPrompt)).toContain("evaluate_expression");
+    expect(JSON.stringify(inspectPrompt)).toContain("evaluate_at_pause");
+    expect(JSON.stringify(inspectPrompt)).not.toContain("evaluate_expression");
   });
 });
 
