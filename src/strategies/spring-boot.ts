@@ -11,7 +11,6 @@ import type {
 import { JdtlsClient } from "../lsp/jdtls-client.js";
 
 export {
-  ManagedJavaDebugAdapterConfigError,
   readManagedJavaDebugAdapterConfig,
   type ManagedJavaDebugAdapterConfig,
 } from "../config/debug-adapters.js";
@@ -130,9 +129,9 @@ const springBootLaunchMetadata: LaunchStrategyMetadata = {
     },
   ],
   prerequisites: [
-    "AI_EDITOR_JDTLS_COMMAND points to the JDT LS executable.",
-    "AI_EDITOR_JAVA_EXECUTABLE points to a Java executable that can run JDT LS.",
-    "AI_EDITOR_JAVA_DEBUG_BUNDLE_PATH points to the Microsoft Java debug bundle jar.",
+    "JDT LS is installed under AI_EDITOR_HOME or AI_EDITOR_JDTLS_COMMAND overrides its location.",
+    "Java is available on PATH or AI_EDITOR_JAVA_EXECUTABLE overrides its location.",
+    "The Microsoft Java debug bundle is installed under AI_EDITOR_HOME or AI_EDITOR_JAVA_DEBUG_BUNDLE_PATH overrides its location.",
     "The Spring Boot project builds and runs locally.",
   ],
 };
