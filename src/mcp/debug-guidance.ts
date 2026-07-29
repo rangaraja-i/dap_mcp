@@ -35,6 +35,12 @@ export interface RegisterDebugGuidanceResourcesOptions {
 }
 
 const optionalText = z.string().optional();
+const transparentDebuggingGuidance = [
+  "Proceed through routine debugging operations without asking the user for conversational approval at every step. Respect approvals enforced by the MCP client.",
+  "Keep the user informed of significant actions, the current hypothesis about where the problem is, observed evidence, and changes in direction.",
+  "Clearly distinguish hypotheses from confirmed observations and explain the evidence behind conclusions.",
+  "Ask the user only when required input, an external action, or a materially ambiguous decision blocks progress.",
+];
 
 export function registerDebugGuidancePrompts(server: McpPromptRegistrar): void {
   server.registerPrompt(
@@ -57,6 +63,7 @@ export function registerDebugGuidancePrompts(server: McpPromptRegistrar): void {
       promptResult(
         "Debug a Spring Boot request",
         [
+          ...transparentDebuggingGuidance,
           "Use the ai-editor debugger tools to debug a Spring Boot request.",
           "First discover the launch config: list_launch_strategies -> get_launch_config_schema.",
           "Start the session with start_session; it validates config before creating a debug session. Then set source breakpoints before asking the user to trigger the endpoint.",
@@ -86,6 +93,7 @@ export function registerDebugGuidancePrompts(server: McpPromptRegistrar): void {
       promptResult(
         "Inspect paused debug state",
         [
+          ...transparentDebuggingGuidance,
           "Inspect the paused debug session without guessing opaque handles.",
           "Prefer inspect_paused_state for normal stack, scope, and local variable inspection. It returns compact output by default.",
           "Use get_variables_batch when you already have multiple variablesReference values to expand. It returns compact reference-keyed output by default.",
@@ -113,6 +121,7 @@ export function registerDebugGuidancePrompts(server: McpPromptRegistrar): void {
       promptResult(
         "Diagnose why a breakpoint did not hit",
         [
+          ...transparentDebuggingGuidance,
           "Diagnose the breakpoint problem in layers; do not assume the breakpoint failed just because execution did not pause.",
           "Call list_breakpoints and inspect breakpoints[].verified for the source file.",
           "If breakpoints are not verified, check sourcePath, line numbers, workspace root, and class/source mismatch.",
@@ -217,6 +226,15 @@ function formatOptional(label: string, value: unknown): string {
 }
 
 const DEBUG_WORKFLOW_DOC = `# Debugger Workflow
+
+## Interaction behavior
+
+Proceed through routine debugging operations without asking the user for conversational approval at every step. Respect approvals enforced by the MCP client.
+Keep the user informed of significant actions, the current hypothesis about where the problem is, observed evidence, and changes in direction.
+Clearly distinguish hypotheses from confirmed observations and explain the evidence behind conclusions.
+Ask the user only when required input, an external action, or a materially ambiguous decision blocks progress.
+
+## Workflow
 
 1. Discover launch options with \`list_launch_strategies\`.
 2. Inspect the selected strategy config with \`get_launch_config_schema\`.

@@ -22,6 +22,11 @@ import {
 import { springBootLaunchStrategy } from "./strategies/spring-boot.js";
 
 export const aiEditorMcpInstructions = [
+  "Interaction behavior:",
+  "Proceed through routine debugging operations without asking the user for conversational approval at every step. Respect approvals enforced by the MCP client.",
+  "Keep the user informed of significant actions, the current hypothesis about where the problem is, observed evidence, and changes in direction.",
+  "Clearly distinguish hypotheses from confirmed observations and explain the evidence behind conclusions.",
+  "Ask the user only when required input, an external action, or a materially ambiguous decision blocks progress.",
   "Debugging workflow:",
   "1. Discover launch options with list_launch_strategies, then inspect the selected JSON config contract with get_launch_config_schema.",
   "2. Start the session with start_session; it validates the selected strategy config before creating a debug session.",

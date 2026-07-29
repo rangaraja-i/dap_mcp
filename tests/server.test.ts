@@ -175,6 +175,10 @@ describe("AI editor MCP server wiring", () => {
       expect(client.getInstructions()).toContain("logging notifications");
       expect(client.getInstructions()).toContain("breakpoints[].verified");
       expect(client.getInstructions()).toContain("array pagination");
+      expect(client.getInstructions()).toContain(
+        "without asking the user for conversational approval",
+      );
+      expect(client.getInstructions()).toContain("observed evidence");
     } finally {
       await client.close().catch(() => undefined);
       await server.close().catch(() => undefined);

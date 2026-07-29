@@ -95,6 +95,7 @@ describe("debug guidance prompts", () => {
     });
     expect(JSON.stringify(prompt)).toContain("POST /auth/login");
     expect(JSON.stringify(prompt)).toContain("src/main/java/com/example/AuthController.java");
+    expect(JSON.stringify(prompt)).toContain("Keep the user informed");
 
     const inspectPrompt = await registered[1]?.callback({
       sessionId: "session-1",
@@ -154,6 +155,7 @@ describe("debug guidance resources", () => {
     expect(JSON.stringify(workflow)).toContain("array pagination");
     expect(JSON.stringify(workflow)).toContain("notifications/message");
     expect(JSON.stringify(workflow)).toContain("side-effect-free");
+    expect(JSON.stringify(workflow)).toContain("Keep the user informed");
     expect(sessions).toMatchObject({
       contents: [
         {

@@ -53,6 +53,50 @@ is_valid_json() {
   ' "${config_file}" >/dev/null 2>&1
 }
 
+add_json_mcp_server() {
+  local config_file="$1"
+
+  node -e '
+    const fs = require("node:fs");
+    const path = require("node:path");
+
+    const configFile = process.argv[1];
+    const command = process.argv[2];
+    const config = fs.existsSync(configFile)
+      ? JSON.parse(fs.readFileSync(configFile, "utf8"))
+      : {};
+    const mode = fs.existsSync(configFile)
+      ? fs.statSync(configFile).mode
+      : 0o600;
+    const temporaryFile = `${configFile}.tmp-${process.pid}`;
+
+    if (
+      config.mcpServers !== undefined &&
+      (config.mcpServers === null ||
+        typeof config.mcpServers !== "object" ||
+        Array.isArray(config.mcpServers))
+    ) {
+      throw new Error(`${configFile} contains an invalid mcpServers value`);
+    }
+
+    config.mcpServers ??= {};
+    config.mcpServers["ai-editor"] = { command };
+
+    fs.mkdirSync(path.dirname(configFile), { recursive: true });
+
+    try {
+      fs.writeFileSync(
+        temporaryFile,
+        `${JSON.stringify(config, null, 2)}\n`,
+        { mode },
+      );
+      fs.renameSync(temporaryFile, configFile);
+    } finally {
+      fs.rmSync(temporaryFile, { force: true });
+    }
+  ' "${config_file}" "${MCP_COMMAND}"
+}
+
 DETECTED_CLIENTS=0
 CONFIGURED_CLIENTS=0
 FAILED_CLIENTS=0
@@ -91,7 +135,6 @@ configure_codex() {
 configure_cursor() {
   local config_dir="${HOME}/.cursor"
   local config_file="${config_dir}/mcp.json"
-  local definition
 
   if [[ ! -d "${config_dir}" && ! -f "${config_file}" ]]; then
     return
@@ -113,21 +156,7 @@ configure_cursor() {
     fi
   fi
 
-  if ! command -v cursor >/dev/null 2>&1; then
-    warn "Cursor configuration found, but the cursor command is unavailable"
-    ((FAILED_CLIENTS += 1))
-    return
-  fi
-
-  definition="$(
-    node -e '
-      process.stdout.write(
-        JSON.stringify({ name: "ai-editor", command: process.argv[1] }),
-      );
-    ' "${MCP_COMMAND}"
-  )"
-
-  if cursor --add-mcp "${definition}"; then
+  if add_json_mcp_server "${config_file}"; then
     log "configured Cursor"
     ((CONFIGURED_CLIENTS += 1))
   else
