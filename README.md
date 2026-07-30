@@ -6,6 +6,20 @@ ai-editor is a local MCP server that gives AI clients structured access to Java 
 
 The installer supports macOS and Linux. It requires Node.js 22.12 or newer, JDK 21 or newer, Python 3.9 or newer, `npm`, `curl`, `tar`, and `unzip`.
 
+The installer resolves and pins the actual JDK 21+ executable for JDT LS. A
+debugged application uses Java from the MCP server's `PATH` by default. Set
+`javaVersion` in its launch configuration to request another installed runtime:
+
+```json
+{
+  "javaVersion": 14
+}
+```
+
+On macOS, version selection checks `PATH`, `java_home`, then SDKMAN. On Linux,
+it checks `PATH` and SDKMAN. An exact SDKMAN identifier such as
+`"14.0.2-tem"` can be used when more than one runtime matches.
+
 From the repository root, run:
 
 ```bash

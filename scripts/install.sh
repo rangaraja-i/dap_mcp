@@ -72,6 +72,33 @@ read_java_major_version() {
   fi
 }
 
+resolve_java_executable() {
+  local java_command="$1"
+  local node_command="$2"
+  local java_home
+  local java_executable
+
+  java_home="$(
+    "${java_command}" -XshowSettings:properties -version 2>&1 |
+      awk '/^[[:space:]]*java\.home[[:space:]]*=/ {
+        sub(/^[^=]*=[[:space:]]*/, "")
+        print
+        exit
+      }'
+  )"
+  [[ -n "${java_home}" ]] ||
+    fail "could not determine java.home from ${java_command}"
+
+  java_executable="${java_home}/bin/java"
+  [[ -x "${java_executable}" ]] ||
+    fail "resolved Java executable is not runnable: ${java_executable}"
+
+  "${node_command}" -e '
+    const { realpathSync } = require("node:fs");
+    process.stdout.write(realpathSync(process.argv[1]));
+  ' "${java_executable}"
+}
+
 verify_sha256() {
   local file="$1"
   local expected="$2"
@@ -103,14 +130,20 @@ for command_name in node npm java python3 curl tar unzip awk sed; do
 done
 
 NODE_EXECUTABLE="$(command -v node)"
-JAVA_EXECUTABLE="$(command -v java)"
-JAVA_MAJOR="$(read_java_major_version "${JAVA_EXECUTABLE}")"
+JAVA_COMMAND="$(command -v java)"
+JAVA_MAJOR="$(read_java_major_version "${JAVA_COMMAND}")"
 
 node -e '
   const [major, minor] = process.versions.node.split(".").map(Number);
   process.exit(major > 22 || (major === 22 && minor >= 12) ? 0 : 1);
 ' || fail "Node.js 22.12 or newer is required"
 ((JAVA_MAJOR >= 21)) || fail "Java 21 or newer is required by JDT LS"
+JAVA_EXECUTABLE="$(
+  resolve_java_executable "${JAVA_COMMAND}" "${NODE_EXECUTABLE}"
+)"
+JAVA_MAJOR="$(read_java_major_version "${JAVA_EXECUTABLE}")"
+((JAVA_MAJOR >= 21)) ||
+  fail "resolved Java executable must be Java 21 or newer"
 python3 -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 9) else 1)' ||
   fail "Python 3.9 or newer is required by the JDT LS launcher"
 

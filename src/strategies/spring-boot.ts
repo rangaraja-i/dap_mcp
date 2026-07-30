@@ -9,6 +9,11 @@ import type {
   LaunchStrategyMetadata,
 } from "../debug/session-manager.js";
 import { JdtlsClient } from "../lsp/jdtls-client.js";
+import {
+  resolveApplicationJavaRuntime,
+  type JavaVersionSelector,
+  type ResolvedJavaRuntime,
+} from "./java-runtime.js";
 
 export {
   readManagedJavaDebugAdapterConfig,
@@ -48,6 +53,7 @@ export interface SpringBootLaunchConfig {
   cwd: string;
   mainClass: string;
   projectName?: string;
+  javaVersion?: JavaVersionSelector;
   args?: readonly string[];
   vmArgs?: readonly string[];
   env?: Record<string, string>;
@@ -57,6 +63,9 @@ export interface SpringBootLaunchStrategyOptions {
   adapterConfig?: ManagedJavaDebugAdapterConfig;
   readAdapterConfig?: () => ManagedJavaDebugAdapterConfig;
   startDebugServer?: (options: JdtlsDebugServerOptions) => Promise<JdtlsDebugServer>;
+  resolveJavaRuntime?: (
+    version: JavaVersionSelector | undefined,
+  ) => Promise<ResolvedJavaRuntime>;
   createAdapter?: (
     options: TcpDebugAdapterFactoryOptions,
   ) => DapRequestClient | Promise<DapRequestClient>;
@@ -88,6 +97,21 @@ const springBootLaunchConfigSchema: Record<string, unknown> = {
       type: "string",
       description: "Optional Java project name when the adapter needs it.",
     },
+    javaVersion: {
+      oneOf: [
+        {
+          type: "integer",
+          minimum: 8,
+        },
+        {
+          type: "string",
+          minLength: 1,
+          pattern: "^[A-Za-z0-9][A-Za-z0-9._+-]*$",
+        },
+      ],
+      description:
+        "Optional application Java selector. Use an integer major version such as 14, or an exact SDKMAN identifier such as 14.0.2-tem. When omitted, Java is resolved from the MCP server's PATH.",
+    },
     args: {
       type: "array",
       items: { type: "string" },
@@ -111,15 +135,16 @@ const springBootLaunchMetadata: LaunchStrategyMetadata = {
   description:
     "Launches a Spring Boot application through managed JDT LS and the Microsoft Java debug bundle.",
   requiredConfig: ["cwd", "mainClass"],
-  optionalConfig: ["projectName", "args", "vmArgs", "env"],
+  optionalConfig: ["projectName", "javaVersion", "args", "vmArgs", "env"],
   configSchema: springBootLaunchConfigSchema,
   examples: [
     {
-      name: "Launch a Spring Boot app",
+      name: "Launch a Spring Boot app with Java 14",
       config: {
         cwd: "/absolute/path/to/spring-boot-project",
         mainClass: "com.example.Application",
         projectName: "spring-boot-project",
+        javaVersion: 14,
         args: ["--server.port=8081"],
         vmArgs: ["-Dspring.profiles.active=local"],
         env: {
@@ -130,7 +155,8 @@ const springBootLaunchMetadata: LaunchStrategyMetadata = {
   ],
   prerequisites: [
     "JDT LS is installed under AI_EDITOR_HOME or AI_EDITOR_JDTLS_COMMAND overrides its location.",
-    "Java is available on PATH or AI_EDITOR_JAVA_EXECUTABLE overrides its location.",
+    "Java 21 or newer is available on PATH or AI_EDITOR_JAVA_EXECUTABLE points to it; this runtime is used by JDT LS.",
+    "The application Java is available on PATH, through macOS java_home, or through SDKMAN. Linux version selection currently supports PATH and SDKMAN.",
     "The Microsoft Java debug bundle is installed under AI_EDITOR_HOME or AI_EDITOR_JAVA_DEBUG_BUNDLE_PATH overrides its location.",
     "The Spring Boot project builds and runs locally.",
   ],
@@ -142,6 +168,8 @@ export function createSpringBootLaunchStrategy(
   const readAdapterConfig =
     options.readAdapterConfig ?? readManagedJavaDebugAdapterConfig;
   const startDebugServer = options.startDebugServer ?? defaultStartDebugServer;
+  const resolveJavaRuntime =
+    options.resolveJavaRuntime ?? resolveApplicationJavaRuntime;
   const createAdapter = options.createAdapter ?? defaultCreateAdapter;
 
   return {
@@ -151,6 +179,9 @@ export function createSpringBootLaunchStrategy(
     async start(config) {
       const launchConfig = validateSpringBootLaunchConfig(config);
       const adapterConfig = options.adapterConfig ?? readAdapterConfig();
+      const applicationJava = await resolveJavaRuntime(
+        launchConfig.javaVersion,
+      );
       const debugServerOptions: JdtlsDebugServerOptions = {
         cwd: launchConfig.cwd,
         jdtlsCommand: adapterConfig.jdtlsCommand,
@@ -175,7 +206,11 @@ export function createSpringBootLaunchStrategy(
         const initialized = waitForInitializedEvent(adapter);
         const launch = adapter.sendRequest(
           "launch",
-          buildLaunchArguments(launchConfig, debugServer),
+          buildLaunchArguments(
+            launchConfig,
+            debugServer,
+            applicationJava.executable,
+          ),
         );
         await Promise.race([initialized, launch.then(() => undefined)]);
         await adapter.sendRequest("configurationDone");
@@ -283,6 +318,7 @@ function validateSpringBootLaunchConfig(config: unknown): SpringBootLaunchConfig
   rejectUnknownConfigKeys(config);
 
   const projectName = readOptionalString(config.projectName, "projectName");
+  const javaVersion = readOptionalJavaVersion(config.javaVersion);
   const args = readOptionalStringArray(config.args, "args");
   const vmArgs = readOptionalStringArray(config.vmArgs, "vmArgs");
   const env = readOptionalStringRecord(config.env, "env");
@@ -293,6 +329,9 @@ function validateSpringBootLaunchConfig(config: unknown): SpringBootLaunchConfig
   };
   if (projectName !== undefined) {
     launchConfig.projectName = projectName;
+  }
+  if (javaVersion !== undefined) {
+    launchConfig.javaVersion = javaVersion;
   }
   if (args !== undefined) {
     launchConfig.args = args;
@@ -316,13 +355,49 @@ function isNonEmptyString(value: unknown): value is string {
 }
 
 function rejectUnknownConfigKeys(config: Record<string, unknown>): void {
-  const knownKeys = new Set(["cwd", "mainClass", "projectName", "args", "vmArgs", "env"]);
+  const knownKeys = new Set([
+    "cwd",
+    "mainClass",
+    "projectName",
+    "javaVersion",
+    "args",
+    "vmArgs",
+    "env",
+  ]);
   const unknownKey = Object.keys(config).find((key) => !knownKeys.has(key));
   if (unknownKey) {
     throw new SpringBootLaunchConfigError(
       `Spring Boot launch config does not support ${unknownKey}`,
     );
   }
+}
+
+function readOptionalJavaVersion(
+  value: unknown,
+): JavaVersionSelector | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+
+  if (typeof value === "number") {
+    if (!Number.isInteger(value) || value < 8) {
+      throw new SpringBootLaunchConfigError(
+        "Spring Boot launch config requires numeric javaVersion to be an integer greater than or equal to 8",
+      );
+    }
+    return value;
+  }
+
+  if (
+    typeof value !== "string" ||
+    !/^[A-Za-z0-9][A-Za-z0-9._+-]*$/u.test(value)
+  ) {
+    throw new SpringBootLaunchConfigError(
+      "Spring Boot launch config requires string javaVersion to be an exact SDKMAN identifier",
+    );
+  }
+
+  return value;
 }
 
 function readOptionalString(value: unknown, path: string): string | undefined {
@@ -392,6 +467,7 @@ function buildInitializeArguments() {
 function buildLaunchArguments(
   config: SpringBootLaunchConfig,
   classpath: Pick<JdtlsDebugServer, "modulePaths" | "classPaths">,
+  javaExecutable: string,
 ) {
   return {
     type: "java",
@@ -405,6 +481,7 @@ function buildLaunchArguments(
     args: toCommandLine(config.args),
     vmArgs: toCommandLine(config.vmArgs),
     env: config.env,
+    javaExec: javaExecutable,
   };
 }
 

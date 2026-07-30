@@ -273,6 +273,8 @@ The current \`spring-boot\` strategy launches a Spring Boot app through managed 
 
 The launch config is JSON. Use \`get_launch_config_schema\` before \`start_session\`.
 
+\`AI_EDITOR_JAVA_EXECUTABLE\` configures the pinned Java 21+ runtime used by JDT LS. The application uses Java from the MCP server's \`PATH\` by default. To request an installed Java major version, provide \`javaVersion: 14\` in the launch config. On macOS, resolution checks \`PATH\`, \`java_home\`, then SDKMAN; on Linux, it checks \`PATH\` and SDKMAN. If multiple SDKMAN runtimes match, retry with an exact identifier such as \`javaVersion: "14.0.2-tem"\`.
+
 \`args: ["--server.port=8081"]\` should bind the debugged Spring Boot app to \`localhost:8081\` if the app starts successfully and no other process owns that port.
 
 Manual \`./mvnw spring-boot:run\` processes are not controlled by this launch strategy. Breakpoints set in the MCP-launched debug session do not affect a manually started app until an attach strategy exists.

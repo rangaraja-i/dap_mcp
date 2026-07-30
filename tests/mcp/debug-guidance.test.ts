@@ -141,6 +141,9 @@ describe("debug guidance resources", () => {
     });
 
     const workflow = await registered[0]?.callback(new URL("debug://docs/workflow"));
+    const springBoot = await registered[2]?.callback(
+      new URL("debug://docs/spring-boot"),
+    );
     const sessions = await registered[3]?.callback(new URL("debug://sessions"));
 
     expect(workflow).toMatchObject({
@@ -156,6 +159,10 @@ describe("debug guidance resources", () => {
     expect(JSON.stringify(workflow)).toContain("notifications/message");
     expect(JSON.stringify(workflow)).toContain("side-effect-free");
     expect(JSON.stringify(workflow)).toContain("Keep the user informed");
+    expect(JSON.stringify(springBoot)).toContain("javaVersion");
+    expect(JSON.stringify(springBoot)).toContain("Java 21+");
+    expect(JSON.stringify(springBoot)).toContain("javaVersion: 14");
+    expect(JSON.stringify(springBoot)).toContain("SDKMAN");
     expect(sessions).toMatchObject({
       contents: [
         {

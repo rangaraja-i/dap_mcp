@@ -1,6 +1,7 @@
 import type { DebugProtocol } from "@vscode/debugprotocol";
 import { describe, expect, test } from "vitest";
 import type { DapExit } from "../../src/dap/client.js";
+import type { JavaVersionSelector } from "../../src/strategies/java-runtime.js";
 import {
   createSpringBootLaunchStrategy,
   SpringBootLaunchConfigError,
@@ -105,9 +106,20 @@ function createStrategyHarness() {
   const startedDebugServers: JdtlsDebugServerOptions[] = [];
   const connectedAdapters: TcpDebugAdapterFactoryOptions[] = [];
   const disposedDebugServers: JdtlsDebugServer[] = [];
+  const resolvedJavaVersions: Array<JavaVersionSelector | undefined> = [];
   const client = new FakeDapClient();
   const strategy = createSpringBootLaunchStrategy({
     adapterConfig: testAdapterConfig,
+    resolveJavaRuntime: async (version) => {
+      resolvedJavaVersions.push(version);
+      return {
+        executable: "/opt/application-jdks/java-14/bin/java",
+        version: "14.0.2",
+        majorVersion: 14,
+        source: "sdkman",
+        sdkmanId: "14.0.2-tem",
+      };
+    },
     startDebugServer: async (options) => {
       startedDebugServers.push(options);
       return {
@@ -136,6 +148,7 @@ function createStrategyHarness() {
     startedDebugServers,
     connectedAdapters,
     disposedDebugServers,
+    resolvedJavaVersions,
   };
 }
 
@@ -149,6 +162,7 @@ describe("spring-boot launch strategy", () => {
       requiredConfig: ["cwd", "mainClass"],
       optionalConfig: [
         "projectName",
+        "javaVersion",
         "args",
         "vmArgs",
         "env",
@@ -159,16 +173,18 @@ describe("spring-boot launch strategy", () => {
       },
       prerequisites: [
         "JDT LS is installed under AI_EDITOR_HOME or AI_EDITOR_JDTLS_COMMAND overrides its location.",
-        "Java is available on PATH or AI_EDITOR_JAVA_EXECUTABLE overrides its location.",
+        "Java 21 or newer is available on PATH or AI_EDITOR_JAVA_EXECUTABLE points to it; this runtime is used by JDT LS.",
+        "The application Java is available on PATH, through macOS java_home, or through SDKMAN. Linux version selection currently supports PATH and SDKMAN.",
         "The Microsoft Java debug bundle is installed under AI_EDITOR_HOME or AI_EDITOR_JAVA_DEBUG_BUNDLE_PATH overrides its location.",
         "The Spring Boot project builds and runs locally.",
       ],
     });
     expect(strategy.metadata.examples[0]).toMatchObject({
-      name: "Launch a Spring Boot app",
+      name: "Launch a Spring Boot app with Java 14",
       config: {
         cwd: "/absolute/path/to/spring-boot-project",
         mainClass: "com.example.Application",
+        javaVersion: 14,
       },
     });
   });
@@ -230,6 +246,29 @@ describe("spring-boot launch strategy", () => {
     expect(startedDebugServers).toHaveLength(0);
   });
 
+  test("rejects invalid application Java selectors", () => {
+    const { strategy } = createStrategyHarness();
+
+    expect(() =>
+      strategy.validateConfig({
+        cwd: "/workspace/app",
+        mainClass: "com.example.Application",
+        javaVersion: 14.5,
+      }),
+    ).toThrow(
+      "Spring Boot launch config requires numeric javaVersion to be an integer greater than or equal to 8",
+    );
+    expect(() =>
+      strategy.validateConfig({
+        cwd: "/workspace/app",
+        mainClass: "com.example.Application",
+        javaVersion: "../jdk-14",
+      }),
+    ).toThrow(
+      "Spring Boot launch config requires string javaVersion to be an exact SDKMAN identifier",
+    );
+  });
+
   test("reads managed adapter env only when starting a session", async () => {
     const strategy = createSpringBootLaunchStrategy({
       readAdapterConfig: () => {
@@ -257,14 +296,20 @@ describe("spring-boot launch strategy", () => {
   });
 
   test("starts managed jdtls debug server, connects to DAP, and sends startup requests", async () => {
-    const { strategy, client, startedDebugServers, connectedAdapters } =
-      createStrategyHarness();
+    const {
+      strategy,
+      client,
+      startedDebugServers,
+      connectedAdapters,
+      resolvedJavaVersions,
+    } = createStrategyHarness();
 
     const launched = await strategy.start(
       {
         cwd: "/workspace/app",
         mainClass: "com.example.Application",
         projectName: "demo-api",
+        javaVersion: 14,
         args: ["--server.port=8081"],
         vmArgs: ["-Dspring.profiles.active=local"],
         env: { SPRING_OUTPUT_ANSI_ENABLED: "always" },
@@ -274,6 +319,7 @@ describe("spring-boot launch strategy", () => {
 
     expect(launched.adapter).toBe(client);
     expect(launched.workspaceRoot).toBe("/workspace/app");
+    expect(resolvedJavaVersions).toEqual([14]);
     expect(startedDebugServers).toEqual([
       {
         cwd: "/workspace/app",
@@ -315,6 +361,7 @@ describe("spring-boot launch strategy", () => {
           args: "--server.port=8081",
           vmArgs: "-Dspring.profiles.active=local",
           env: { SPRING_OUTPUT_ANSI_ENABLED: "always" },
+          javaExec: "/opt/application-jdks/java-14/bin/java",
         },
       },
       {
@@ -324,10 +371,36 @@ describe("spring-boot launch strategy", () => {
     ]);
   });
 
+  test("uses resolved PATH Java when javaVersion is omitted", async () => {
+    const { strategy, client, resolvedJavaVersions } = createStrategyHarness();
+
+    await strategy.start(
+      {
+        cwd: "/workspace/app",
+        mainClass: "com.example.Application",
+      },
+      { sessionId: "debug-session-1" },
+    );
+
+    expect(resolvedJavaVersions).toEqual([undefined]);
+    expect(client.requests).toContainEqual({
+      command: "launch",
+      args: expect.objectContaining({
+        javaExec: "/opt/application-jdks/java-14/bin/java",
+      }),
+    });
+  });
+
   test("sends configurationDone before waiting for launch response", async () => {
     const client = new ConfigurationDoneGatedDapClient();
     const strategy = createSpringBootLaunchStrategy({
       adapterConfig: testAdapterConfig,
+      resolveJavaRuntime: async () => ({
+        executable: "/opt/application-jdks/current/bin/java",
+        version: "21.0.9",
+        majorVersion: 21,
+        source: "path",
+      }),
       startDebugServer: async () => ({
         port: 4711,
         modulePaths: [],
@@ -361,6 +434,12 @@ describe("spring-boot launch strategy", () => {
     let debugServerDisposeCount = 0;
     const strategy = createSpringBootLaunchStrategy({
       adapterConfig: testAdapterConfig,
+      resolveJavaRuntime: async () => ({
+        executable: "/opt/application-jdks/current/bin/java",
+        version: "21.0.9",
+        majorVersion: 21,
+        source: "path",
+      }),
       startDebugServer: async () => ({
         port: 4711,
         modulePaths: [],
