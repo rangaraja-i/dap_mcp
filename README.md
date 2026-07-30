@@ -33,6 +33,18 @@ configurations, run:
 ./scripts/install.sh --configure
 ```
 
+To update ai-editor, update this repository and rerun `./scripts/install.sh`.
+Restart the MCP server or AI client afterward. Run
+`./scripts/install.sh --configure` instead only when the release notes say that
+the client MCP configuration changed.
+
+The `ai-editor` MCP entry is updated non-destructively. Managed fields such as
+the command, arguments, or transport may be changed when required. Existing
+environment values and unrelated client settings are preserved; newly required
+environment keys may be added without overwriting existing values. Every
+release that requires installation or client-configuration changes must state
+which installer command users should rerun.
+
 The server and its Java debugging infrastructure are installed under:
 
 ```text

@@ -2,6 +2,9 @@
 
 set -uo pipefail
 
+SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+CONFIG_UPDATER="${SCRIPT_DIR}/update-mcp-config.mjs"
+
 log() {
   printf 'ai-editor: %s\n' "$*"
 }
@@ -53,48 +56,31 @@ is_valid_json() {
   ' "${config_file}" >/dev/null 2>&1
 }
 
-add_json_mcp_server() {
+update_json_mcp_server() {
   local config_file="$1"
 
-  node -e '
-    const fs = require("node:fs");
-    const path = require("node:path");
+  node "${CONFIG_UPDATER}" json "${config_file}" "${MCP_COMMAND}"
+}
 
-    const configFile = process.argv[1];
-    const command = process.argv[2];
-    const config = fs.existsSync(configFile)
-      ? JSON.parse(fs.readFileSync(configFile, "utf8"))
-      : {};
-    const mode = fs.existsSync(configFile)
-      ? fs.statSync(configFile).mode
-      : 0o600;
-    const temporaryFile = `${configFile}.tmp-${process.pid}`;
+update_codex_mcp_server() {
+  local config_file="$1"
 
-    if (
-      config.mcpServers !== undefined &&
-      (config.mcpServers === null ||
-        typeof config.mcpServers !== "object" ||
-        Array.isArray(config.mcpServers))
-    ) {
-      throw new Error(`${configFile} contains an invalid mcpServers value`);
-    }
+  node "${CONFIG_UPDATER}" codex-toml "${config_file}" "${MCP_COMMAND}"
+}
 
-    config.mcpServers ??= {};
-    config.mcpServers["ai-editor"] = { command };
+log_configuration_result() {
+  local client="$1"
+  local result="$2"
 
-    fs.mkdirSync(path.dirname(configFile), { recursive: true });
-
-    try {
-      fs.writeFileSync(
-        temporaryFile,
-        `${JSON.stringify(config, null, 2)}\n`,
-        { mode },
-      );
-      fs.renameSync(temporaryFile, configFile);
-    } finally {
-      fs.rmSync(temporaryFile, { force: true });
-    }
-  ' "${config_file}" "${MCP_COMMAND}"
+  case "${result}" in
+    added) log "configured ${client}" ;;
+    updated) log "updated ${client}" ;;
+    unchanged) log "${client} already has the current ai-editor configuration" ;;
+    *)
+      warn "unexpected configuration result for ${client}: ${result}"
+      return 1
+      ;;
+  esac
 }
 
 DETECTED_CLIENTS=0
@@ -118,8 +104,17 @@ configure_codex() {
   fi
 
   if codex mcp get ai-editor --json >/dev/null 2>&1; then
-    log "Codex already has an ai-editor MCP server"
-    ((CONFIGURED_CLIENTS += 1))
+    local result
+    if result="$(update_codex_mcp_server "${config_file}")"; then
+      if log_configuration_result "Codex" "${result}"; then
+        ((CONFIGURED_CLIENTS += 1))
+      else
+        ((FAILED_CLIENTS += 1))
+      fi
+    else
+      warn "could not update Codex without replacing its existing settings"
+      ((FAILED_CLIENTS += 1))
+    fi
     return
   fi
 
@@ -148,17 +143,15 @@ configure_cursor() {
       ((FAILED_CLIENTS += 1))
       return
     fi
-
-    if has_json_mcp_server "${config_file}"; then
-      log "Cursor already has an ai-editor MCP server"
-      ((CONFIGURED_CLIENTS += 1))
-      return
-    fi
   fi
 
-  if add_json_mcp_server "${config_file}"; then
-    log "configured Cursor"
-    ((CONFIGURED_CLIENTS += 1))
+  local result
+  if result="$(update_json_mcp_server "${config_file}")"; then
+    if log_configuration_result "Cursor" "${result}"; then
+      ((CONFIGURED_CLIENTS += 1))
+    else
+      ((FAILED_CLIENTS += 1))
+    fi
   else
     warn "could not configure Cursor"
     ((FAILED_CLIENTS += 1))
@@ -183,8 +176,17 @@ configure_claude() {
     fi
 
     if has_json_mcp_server "${config_file}"; then
-      log "Claude already has an ai-editor MCP server"
-      ((CONFIGURED_CLIENTS += 1))
+      local result
+      if result="$(update_json_mcp_server "${config_file}")"; then
+        if log_configuration_result "Claude" "${result}"; then
+          ((CONFIGURED_CLIENTS += 1))
+        else
+          ((FAILED_CLIENTS += 1))
+        fi
+      else
+        warn "could not update Claude without replacing its existing settings"
+        ((FAILED_CLIENTS += 1))
+      fi
       return
     fi
   fi
@@ -212,6 +214,8 @@ configure_claude() {
 [[ -n "${HOME:-}" ]] || fail "HOME is not set"
 command -v node >/dev/null 2>&1 ||
   fail "required command not found: node"
+[[ -f "${CONFIG_UPDATER}" ]] ||
+  fail "configuration updater not found: ${CONFIG_UPDATER}"
 
 AI_EDITOR_INSTALL_HOME="$(resolve_ai_editor_home)"
 MCP_COMMAND="${AI_EDITOR_INSTALL_HOME}/bin/ai-editor-mcp"
